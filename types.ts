@@ -112,6 +112,8 @@ export interface QdrantDatabaseParams {
     qdrant_port?: number;
     collection_name?: string;
     keyword_index?: boolean;   // also store a BM25 keyword vector per chunk, for hybrid search (Qdrant >= 1.18)
+    alias?: string;            // stable name for readers; moved to collection_name after each successful sync
+    alias_min_ratio?: number;  // move the alias only if collection_name holds at least this share of its current target's points (default 0.5)
 }
 
 export interface EmbeddingConfig {

@@ -55,12 +55,24 @@ export class DatabaseManager {
             return { db, type: 'sqlite' };
         } else if (dbConfig.type === 'qdrant') {
             const params = dbConfig.params as QdrantDatabaseParams;
-            const qdrantUrl = params.qdrant_url || 'http://localhost:6333';
-            const qdrantPort = params.qdrant_port || 443;
-            const collectionName = params.collection_name || `${config.product_name.toLowerCase().replace(/\s+/g, '_')}_${config.version}`;
-            
-            logger.info(`Connecting to Qdrant at ${qdrantUrl}:${qdrantPort}, collection: ${collectionName}`);
-            const qdrantClient = new QdrantClient({ url: qdrantUrl, apiKey: process.env.QDRANT_API_KEY, port: qdrantPort });
+            const collectionName = this.qdrantCollectionName(config);
+
+            logger.info(`Connecting to Qdrant at ${params.qdrant_url || 'http://localhost:6333'}:${params.qdrant_port || 443}, collection: ${collectionName}`);
+            const qdrantClient = this.qdrantClient(params);
+
+            // Qdrant refuses to create a collection named like an alias, and
+            // createCollectionQdrant reads that refusal as "already exists", so
+            // the source would write through the alias into whatever collection
+            // it points at, typically the previous version's.
+            let aliasTarget: string | undefined;
+            try {
+                aliasTarget = await this.aliasTargetQdrant(qdrantClient, collectionName);
+            } catch (error) {
+                logger.warn(`Could not list Qdrant aliases to check that ${collectionName} is not one:`, error);
+            }
+            if (aliasTarget !== undefined) {
+                throw new Error(`collection_name ${collectionName} is an alias of collection ${aliasTarget}; set collection_name to the collection this source writes, and the alias under 'alias'`);
+            }
 
             await this.createCollectionQdrant(qdrantClient, collectionName, logger, embeddingDimension, !!params.keyword_index);
             const connection: QdrantDB = { client: qdrantClient, collectionName, type: 'qdrant' };
@@ -84,6 +96,104 @@ export class DatabaseManager {
             logger.error(errMsg);
             throw new Error(errMsg);
         }
+    }
+
+    static qdrantCollectionName(config: SourceConfig): string {
+        const params = config.database_config.params as QdrantDatabaseParams;
+        return params.collection_name || `${config.product_name.toLowerCase().replace(/\s+/g, '_')}_${config.version}`;
+    }
+
+    static qdrantClient(params: QdrantDatabaseParams): QdrantClient {
+        return new QdrantClient({
+            url: params.qdrant_url || 'http://localhost:6333',
+            apiKey: process.env.QDRANT_API_KEY,
+            port: params.qdrant_port || 443,
+        });
+    }
+
+    static readonly DEFAULT_ALIAS_MIN_RATIO = 0.5;
+
+    /** The collection `name` is an alias of, or undefined when it is not an alias. */
+    static async aliasTargetQdrant(qdrantClient: QdrantClient, name: string): Promise<string | undefined> {
+        const { aliases } = await qdrantClient.getAliases();
+        return aliases.find(a => a.alias_name === name)?.collection_name;
+    }
+
+    /**
+     * Moves a source's `alias` to its collection after a successful sync. Does
+     * nothing for a source without an alias or not on Qdrant. Throws when the
+     * alias can't or mustn't move, which fails the source.
+     */
+    static async updateAliasQdrant(config: SourceConfig, parentLogger: Logger): Promise<void> {
+        if (config.database_config?.type !== 'qdrant') return;
+        const params = config.database_config.params as QdrantDatabaseParams;
+        if (!params.alias) return;
+        const minRatio = params.alias_min_ratio === undefined ? this.DEFAULT_ALIAS_MIN_RATIO : Number(params.alias_min_ratio);
+        await this.moveAliasQdrant(
+            this.qdrantClient(params),
+            params.alias,
+            this.qdrantCollectionName(config),
+            minRatio,
+            parentLogger.child('alias'),
+        );
+    }
+
+    /**
+     * Points `alias` at `collectionName` in one request, so readers that use
+     * the alias switch collections atomically and never see it missing.
+     *
+     * Refuses (throws) when `collectionName` is empty or holds fewer than
+     * `minRatio` × the points of the alias's current target, so a collection
+     * that is still filling never replaces a full one. A sync's own counters
+     * can't serve as this check: an unchanged source reports no pages.
+     *
+     * Returns whether the alias moved, and the collection it pointed at
+     * before (null when the alias is new).
+     */
+    static async moveAliasQdrant(
+        qdrantClient: QdrantClient,
+        alias: string,
+        collectionName: string,
+        minRatio: number,
+        logger: Logger,
+    ): Promise<{ moved: boolean; previous: string | null }> {
+        if (!(Number.isFinite(minRatio) && minRatio >= 0 && minRatio <= 1)) {
+            throw new Error(`alias_min_ratio must be a number from 0 to 1, got ${minRatio}`);
+        }
+        if (alias === collectionName) {
+            throw new Error(`alias ${alias} is the same as collection_name; give the alias a version-free name of its own`);
+        }
+
+        const previous = (await this.aliasTargetQdrant(qdrantClient, alias)) ?? null;
+        if (previous === collectionName) {
+            logger.debug(`Alias ${alias} already points at ${collectionName}`);
+            return { moved: false, previous };
+        }
+        if (previous === null) {
+            const { collections } = await qdrantClient.getCollections();
+            if (collections.some(c => c.name === alias)) {
+                throw new Error(`alias ${alias} is the name of an existing collection, and Qdrant can't create an alias with that name`);
+            }
+        }
+
+        const count = async (name: string) => (await qdrantClient.count(name, { exact: true })).count;
+        const targetPoints = await count(collectionName);
+        const previousPoints = previous === null ? 0 : await count(previous);
+        if (targetPoints === 0 || targetPoints < minRatio * previousPoints) {
+            throw new Error(
+                `not moving alias ${alias} from ${previous} (${previousPoints} points) to ${collectionName} ` +
+                `(${targetPoints} points): it needs more than 0 and at least ${minRatio} × ${previousPoints} points`,
+            );
+        }
+
+        await qdrantClient.updateCollectionAliases({
+            actions: [
+                ...(previous === null ? [] : [{ delete_alias: { alias_name: alias } }]),
+                { create_alias: { collection_name: collectionName, alias_name: alias } },
+            ],
+        });
+        logger.info(`Moved alias ${alias} from ${previous ?? '(none)'} (${previousPoints} points) to ${collectionName} (${targetPoints} points)`);
+        return { moved: true, previous };
     }
 
     // Qdrant computes the BM25 keyword vector itself from the chunk text

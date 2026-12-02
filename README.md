@@ -272,6 +272,8 @@ Configuration is managed through two files:
                     *   `qdrant_port`: (Optional) Port for the Qdrant REST API. Defaults to `443` if `qdrant_url` starts with `https`, otherwise `6333`.
                     *   `collection_name`: (Optional) Name of the Qdrant collection to use. Defaults to `<product_name>_<version>` (lowercased, spaces replaced with underscores).
                     *   `keyword_index`: (Optional) `true` to also store a BM25 keyword vector per chunk, so the MCP server can run hybrid search (`HYBRID_SEARCH=true`). Needs Qdrant 1.18 or later. See [Qdrant keyword index](#qdrant-keyword-index).
+                    *   `alias`: (Optional) A stable, version-free name for readers, moved to `collection_name` after each successful sync. See [Qdrant aliases](#qdrant-aliases).
+                    *   `alias_min_ratio`: (Optional) Move the alias only if `collection_name` holds at least this share of the points in the collection the alias points at now. Defaults to `0.5`.
 
         Optional embedding configuration:
         *   `embedding.provider`: Provider for embeddings (`openai` or `azure`).
@@ -724,6 +726,37 @@ With `keyword_index: true`, each chunk is stored with two vectors: the embedding
 *   **Existing collections** get it added on the next sync (Qdrant 1.18+ vector schema update), and every chunk stored before then is backfilled from its stored text. Embeddings are not recomputed. The backfill only reads chunks that lack the vector, so it resumes if interrupted and costs one empty scroll once done.
 *   On a Qdrant older than 1.18 the sync logs a warning and stores chunks without the keyword vector.
 *   Turning the option off later stops writing the vector; the existing ones stay unused.
+
+#### Qdrant aliases
+
+A versioned docs source usually puts the version in its collection name, so every reader has to change when the docs move to a new version, and a reader that switches before the first sync finds the new collection empty. Give the source an `alias` and point readers at the alias instead:
+
+```yaml
+- type: website
+  product_name: 'istio'
+  version: '1.32.x'
+  url: 'https://docs.example.com/istio/1.32.x/'
+  database_config:
+    type: 'qdrant'
+    params:
+      collection_name: 'istio_1-32-x'   # what this source writes
+      alias: 'istio_current'            # what readers use
+```
+
+After the source syncs without an error, doc2vec points the alias at `collection_name`. If the alias pointed at another collection, it is moved in a single `POST /collections/aliases` request, so a reader's search goes either to the old collection or to the new one, never to a missing one.
+
+A version bump then changes only `version`, `url` and `collection_name`. The new collection fills on the next sync, and the alias moves at the end of it. The old collection is kept: doc2vec never deletes a collection.
+
+The alias is not moved, and the source fails, when:
+*   `collection_name` holds no points, or fewer than `alias_min_ratio` (default `0.5`) × the points of the collection the alias points at now. This keeps a partial crawl from replacing a complete one. The next successful sync tries again.
+*   the alias name is a collection, or equals `collection_name`.
+
+doc2vec also refuses a `collection_name` that is an existing alias. Writing to it would change the collection the alias points at, usually the previous version's.
+
+Qdrant notes:
+*   Deleting a collection also deletes the aliases that point at it.
+*   `GET /collections` doesn't list aliases. Use `GET /aliases`, or `GET /collections/<name>/exists`, which is true for an alias.
+*   Searches, scrolls, counts and upserts all work through an alias.
 
 ## PDF Processing
 
