@@ -76,6 +76,7 @@ vi.mock('../database', () => ({
         getChunkHashesByUrlQdrant: vi.fn().mockResolvedValue([]),
         getStoredUrlsByPrefixSQLite: vi.fn().mockReturnValue([]),
         getStoredUrlsByPrefixQdrant: vi.fn().mockResolvedValue([]),
+        updateAliasQdrant: vi.fn().mockResolvedValue(undefined),
     },
 }));
 
@@ -360,6 +361,41 @@ describe('Doc2Vec class', () => {
             const { instance, processWebsite } = makeTwoSourceInstance();
             await expect(instance.run({ indices: [5] })).rejects.toThrow(/index out of range: 5/);
             expect(processWebsite).not.toHaveBeenCalled();
+        });
+    });
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // 1c. run() moves a source's Qdrant alias after it syncs
+    // ─────────────────────────────────────────────────────────────────────────
+    describe('run alias move', () => {
+        it('moves the alias of each source that synced, and of none that failed', async () => {
+            const { DatabaseManager } = await import('../database');
+            const config = makeMinimalConfig();
+            config.sources.push({ ...config.sources[0], product_name: 'Broken' });
+            const instance = new Doc2Vec(writeTestConfig('run-alias.yaml', config));
+            (instance as any).processWebsite = vi.fn(async (source: any) => {
+                if (source.product_name === 'Broken') throw new Error('sitemap 500');
+            });
+
+            const stats = await instance.run();
+
+            expect(DatabaseManager.updateAliasQdrant).toHaveBeenCalledOnce();
+            expect((DatabaseManager.updateAliasQdrant as any).mock.calls[0][0].product_name).toBe('TestSite');
+            expect(stats.map(s => s.ok)).toEqual([true, false]);
+        });
+
+        it('fails the source when the alias is not moved', async () => {
+            const { DatabaseManager } = await import('../database');
+            (DatabaseManager.updateAliasQdrant as any).mockRejectedValueOnce(
+                new Error('not moving alias istio_current from istio_1-32-x (1773 points) to istio_1-33-x (12 points)'),
+            );
+            const instance = new Doc2Vec(writeTestConfig('run-alias-refused.yaml', makeMinimalConfig()));
+            (instance as any).processWebsite = vi.fn(async () => {});
+
+            const stats = await instance.run();
+
+            expect(stats[0].ok).toBe(false);
+            expect(stats[0].error).toMatch(/not moving alias istio_current/);
         });
     });
 

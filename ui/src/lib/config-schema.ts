@@ -112,6 +112,8 @@ export const DATABASE_TYPES: Record<string, { label: string; fields: FieldDef[] 
       { key: 'qdrant_port', label: 'Port', type: 'number', placeholder: '6333' },
       { key: 'collection_name', label: 'Collection', type: 'string', placeholder: 'my-product' },
       { key: 'keyword_index', label: 'Keyword index (BM25)', type: 'boolean', help: 'Stores a BM25 keyword vector per chunk so the MCP server can run hybrid search (HYBRID_SEARCH=true). Needs Qdrant 1.18 or later; existing chunks are backfilled on the next sync' },
+      { key: 'alias', label: 'Alias', type: 'string', placeholder: 'my-product_current', help: 'A stable name for readers. After each successful sync it is moved to this collection, so a version bump changes only the collection name here' },
+      { key: 'alias_min_ratio', label: 'Alias min ratio', type: 'number', placeholder: '0.5', help: 'Move the alias only if this collection holds at least this share of the points in the collection the alias points at now' },
     ],
   },
 };

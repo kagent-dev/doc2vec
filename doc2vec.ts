@@ -256,6 +256,11 @@ export class Doc2Vec {
                     errorMessage = `Unknown source type: ${(sourceConfig as any).type}`;
                     sourceLogger.error(errorMessage);
                 }
+                // Readers that use the source's alias switch to its
+                // collection only once it has synced and holds enough points.
+                if (ok) {
+                    await DatabaseManager.updateAliasQdrant(sourceConfig, sourceLogger);
+                }
             } catch (error) {
                 ok = false;
                 errorMessage = error instanceof Error ? error.message : String(error);

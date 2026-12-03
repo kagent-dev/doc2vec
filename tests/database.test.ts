@@ -1668,6 +1668,7 @@ describe('Qdrant keyword index', () => {
         const create = vi.spyOn(DatabaseManager, 'createCollectionQdrant').mockResolvedValue(undefined);
         const ensure = vi.spyOn(DatabaseManager, 'ensureKeywordVectorQdrant').mockResolvedValue(true);
         const backfill = vi.spyOn(DatabaseManager, 'backfillKeywordVectorsQdrant').mockRejectedValue(new Error('timeout'));
+        const aliasTarget = vi.spyOn(DatabaseManager, 'aliasTargetQdrant').mockResolvedValue(undefined);
         try {
             const config = {
                 type: 'website', product_name: 'p', version: 'v', url: 'https://d/', max_size: 1,
@@ -1678,7 +1679,7 @@ describe('Qdrant keyword index', () => {
             expect(create).toHaveBeenCalledWith(expect.anything(), 'c', expect.anything(), TEST_EMBEDDING_DIMENSION, true);
             expect(backfill).toHaveBeenCalledOnce();
         } finally {
-            create.mockRestore(); ensure.mockRestore(); backfill.mockRestore();
+            create.mockRestore(); ensure.mockRestore(); backfill.mockRestore(); aliasTarget.mockRestore();
         }
     });
 
@@ -1732,5 +1733,149 @@ describe('Qdrant point ids', () => {
         const hex = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
         expect(DatabaseManager.qdrantPointId(createTestChunk({ metadata: { chunk_id: hex, chunk_index: undefined as any } })))
             .toBe(Utils.hashToUuid(hex));
+    });
+});
+
+describe('Qdrant aliases', () => {
+    /** A Qdrant client stub with these aliases ({alias: collection}), collections and point counts. */
+    function aliasClient(aliases: Record<string, string>, points: Record<string, number>) {
+        return {
+            getAliases: vi.fn().mockResolvedValue({
+                aliases: Object.entries(aliases).map(([alias_name, collection_name]) => ({ alias_name, collection_name })),
+            }),
+            getCollections: vi.fn().mockResolvedValue({ collections: Object.keys(points).map(name => ({ name })) }),
+            count: vi.fn(async (name: string) => {
+                if (!(name in points)) throw new Error(`Not found: Collection \`${name}\` doesn't exist!`);
+                return { count: points[name] };
+            }),
+            updateCollectionAliases: vi.fn().mockResolvedValue(true),
+        };
+    }
+
+    it('moves an alias to a filled collection in one request that deletes and recreates it', async () => {
+        const client = aliasClient({ istio_current: 'istio_1-31-x' }, { 'istio_1-31-x': 1800, 'istio_1-32-x': 1773 });
+        const result = await DatabaseManager.moveAliasQdrant(client as any, 'istio_current', 'istio_1-32-x', 0.5, testLogger);
+        expect(result).toEqual({ moved: true, previous: 'istio_1-31-x' });
+        expect(client.updateCollectionAliases).toHaveBeenCalledOnce();
+        expect(client.updateCollectionAliases).toHaveBeenCalledWith({
+            actions: [
+                { delete_alias: { alias_name: 'istio_current' } },
+                { create_alias: { collection_name: 'istio_1-32-x', alias_name: 'istio_current' } },
+            ],
+        });
+        expect(client.count).toHaveBeenCalledWith('istio_1-32-x', { exact: true });
+    });
+
+    it('creates a new alias without a delete action', async () => {
+        const client = aliasClient({}, { 'istio_1-32-x': 10 });
+        await expect(DatabaseManager.moveAliasQdrant(client as any, 'istio_current', 'istio_1-32-x', 0.5, testLogger))
+            .resolves.toEqual({ moved: true, previous: null });
+        expect(client.updateCollectionAliases).toHaveBeenCalledWith({
+            actions: [{ create_alias: { collection_name: 'istio_1-32-x', alias_name: 'istio_current' } }],
+        });
+    });
+
+    it('does nothing when the alias already points at the collection', async () => {
+        const client = aliasClient({ istio_current: 'istio_1-32-x' }, { 'istio_1-32-x': 0 });
+        await expect(DatabaseManager.moveAliasQdrant(client as any, 'istio_current', 'istio_1-32-x', 0.5, testLogger))
+            .resolves.toEqual({ moved: false, previous: 'istio_1-32-x' });
+        expect(client.count).not.toHaveBeenCalled();
+        expect(client.updateCollectionAliases).not.toHaveBeenCalled();
+    });
+
+    it('refuses an empty collection, or one under the ratio of the current target', async () => {
+        const empty = aliasClient({}, { 'istio_1-33-x': 0 });
+        await expect(DatabaseManager.moveAliasQdrant(empty as any, 'istio_current', 'istio_1-33-x', 0.5, testLogger))
+            .rejects.toThrow(/not moving alias istio_current .* \(0 points\)/);
+        expect(empty.updateCollectionAliases).not.toHaveBeenCalled();
+
+        const partial = aliasClient({ istio_current: 'istio_1-32-x' }, { 'istio_1-32-x': 1773, 'istio_1-33-x': 600 });
+        await expect(DatabaseManager.moveAliasQdrant(partial as any, 'istio_current', 'istio_1-33-x', 0.5, testLogger))
+            .rejects.toThrow('not moving alias istio_current from istio_1-32-x (1773 points) to istio_1-33-x (600 points)');
+        expect(partial.updateCollectionAliases).not.toHaveBeenCalled();
+
+        // The same collection passes once the ratio allows it
+        await expect(DatabaseManager.moveAliasQdrant(partial as any, 'istio_current', 'istio_1-33-x', 0.3, testLogger))
+            .resolves.toEqual({ moved: true, previous: 'istio_1-32-x' });
+    });
+
+    it('refuses an alias named like a collection, or like its own collection_name', async () => {
+        const client = aliasClient({}, { istio: 50, 'istio_1-32-x': 50 });
+        await expect(DatabaseManager.moveAliasQdrant(client as any, 'istio', 'istio_1-32-x', 0.5, testLogger))
+            .rejects.toThrow('alias istio is the name of an existing collection');
+        await expect(DatabaseManager.moveAliasQdrant(client as any, 'istio_1-32-x', 'istio_1-32-x', 0.5, testLogger))
+            .rejects.toThrow('is the same as collection_name');
+        expect(client.updateCollectionAliases).not.toHaveBeenCalled();
+    });
+
+    it('refuses a ratio outside 0 to 1', async () => {
+        const client = aliasClient({}, { c: 1 });
+        for (const ratio of [-0.1, 1.5, NaN]) {
+            await expect(DatabaseManager.moveAliasQdrant(client as any, 'a', 'c', ratio, testLogger))
+                .rejects.toThrow('alias_min_ratio must be a number from 0 to 1');
+        }
+    });
+
+    describe('updateAliasQdrant', () => {
+        const source = (params: any, type = 'qdrant') => ({
+            type: 'website', product_name: 'Istio Docs', version: '1.32.x', url: 'https://d/', max_size: 1,
+            database_config: { type, params },
+        }) as any;
+
+        it('moves the alias to the source collection, with the default ratio', async () => {
+            const move = vi.spyOn(DatabaseManager, 'moveAliasQdrant').mockResolvedValue({ moved: true, previous: null });
+            try {
+                await DatabaseManager.updateAliasQdrant(source({ collection_name: 'istio_1-32-x', alias: 'istio_current' }), testLogger);
+                expect(move).toHaveBeenCalledWith(expect.anything(), 'istio_current', 'istio_1-32-x', 0.5, expect.anything());
+
+                // The default collection name, and a ratio from YAML
+                await DatabaseManager.updateAliasQdrant(source({ alias: 'istio_current', alias_min_ratio: '0.8' }), testLogger);
+                expect(move).toHaveBeenLastCalledWith(expect.anything(), 'istio_current', 'istio_docs_1.32.x', 0.8, expect.anything());
+            } finally {
+                move.mockRestore();
+            }
+        });
+
+        it('does nothing without an alias or off Qdrant', async () => {
+            const move = vi.spyOn(DatabaseManager, 'moveAliasQdrant');
+            try {
+                await DatabaseManager.updateAliasQdrant(source({ collection_name: 'c' }), testLogger);
+                await DatabaseManager.updateAliasQdrant(source({ db_path: ':memory:', alias: 'a' }, 'sqlite'), testLogger);
+                expect(move).not.toHaveBeenCalled();
+            } finally {
+                move.mockRestore();
+            }
+        });
+    });
+
+    describe('initDatabase', () => {
+        const config = {
+            type: 'website', product_name: 'p', version: 'v', url: 'https://d/', max_size: 1,
+            database_config: { type: 'qdrant', params: { qdrant_url: 'http://localhost', qdrant_port: 6333, collection_name: 'istio_current' } },
+        } as any;
+
+        it('refuses a collection_name that is an alias, before creating anything', async () => {
+            const target = vi.spyOn(DatabaseManager, 'aliasTargetQdrant').mockResolvedValue('istio_1-31-x');
+            const create = vi.spyOn(DatabaseManager, 'createCollectionQdrant').mockResolvedValue(undefined);
+            try {
+                await expect(DatabaseManager.initDatabase(config, testLogger, TEST_EMBEDDING_DIMENSION))
+                    .rejects.toThrow('collection_name istio_current is an alias of collection istio_1-31-x');
+                expect(create).not.toHaveBeenCalled();
+            } finally {
+                target.mockRestore(); create.mockRestore();
+            }
+        });
+
+        it('carries on when the aliases cannot be listed', async () => {
+            const target = vi.spyOn(DatabaseManager, 'aliasTargetQdrant').mockRejectedValue(new Error('ECONNREFUSED'));
+            const create = vi.spyOn(DatabaseManager, 'createCollectionQdrant').mockResolvedValue(undefined);
+            try {
+                const db = await DatabaseManager.initDatabase(config, testLogger, TEST_EMBEDDING_DIMENSION) as QdrantDB;
+                expect(db.collectionName).toBe('istio_current');
+                expect(create).toHaveBeenCalledOnce();
+            } finally {
+                target.mockRestore(); create.mockRestore();
+            }
+        });
     });
 });
