@@ -19,3 +19,19 @@ taken from the raw HTML. Still open:
   same limit). `CONCURRENT=4` is more than doc2vec uses (one session at a time).
 - **Exclude `_print` pages** in the kubernetes source config (`exclude_paths`/pattern):
   they duplicate content already indexed page by page.
+
+## Dependencies / CI
+
+- **web-tree-sitter 0.26+ (Snyk #138, #146, closed).** The 0.26+ runtime renamed its
+  wasm to `web-tree-sitter.wasm` and its new ABI rejects the prebuilt
+  `tree-sitter-wasms` grammars (last published 0.1.13, Oct 2025, built with
+  tree-sitter-cli 0.20). Upgrading would make code chunking fall back to token
+  chunking for every language. Revisit once a grammar package built for the new ABI
+  exists.
+- **@chonkiejs/core 0.0.10+ (Snyk #140, closed).** Needs musl binaries of
+  `@kreuzberg/tree-sitter-language-pack` that are not published, which breaks the
+  Wolfi Docker build.
+- **GitHub Actions on Node 20.** The v2.18.0 tag run warns that `actions/checkout@v4`,
+  `docker/login-action@v3`, `docker/setup-qemu-action@v3`, `docker/setup-buildx-action@v3`
+  and `softprops/action-gh-release@v2` target the deprecated Node 20 runtime. Move to
+  majors that run on Node 24 (keeping the SHA pins from #151).
