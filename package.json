@@ -1,6 +1,6 @@
 {
     "name": "doc2vec",
-    "version": "2.18.0",
+    "version": "2.18.1",
     "type": "commonjs",
     "engines": {
         "node": ">=22"
@@ -40,14 +40,14 @@
         "@qdrant/qdrant-js": "^1.19.0",
         "axios": "^1.21.0",
         "better-sqlite3": "^13.0.3",
-        "chalk": "^5.4.1",
+        "chalk": "^5.6.2",
         "cheerio": "^1.2.0",
         "commander": "^15.0.0",
         "croner": "^10.0.1",
         "dotenv": "^16.3.1",
         "express": "^5.3.0",
         "js-yaml": "^4.3.1",
-        "jsdom": "^26.0.0",
+        "jsdom": "^27.4.0",
         "mammoth": "^1.13.0",
         "openai": "^4.20.1",
         "pdfjs-dist": "^5.3.31",
