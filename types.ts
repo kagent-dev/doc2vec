@@ -35,6 +35,7 @@ export interface WebsiteSourceConfig extends BaseSourceConfig {
     url: string;
     sitemap_url?: string; // Optional sitemap URL to extract additional URLs to crawl
     markdown_store?: boolean; // Enable storing generated markdown in Postgres (default: false)
+    render_mode?: 'auto' | 'http' | 'browser'; // How to fetch HTML pages: 'auto' (default: HTTP first with browser fallback), 'http', or 'browser'
 }
 
 // Configuration specific to GitHub repo sources

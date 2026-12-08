@@ -28,6 +28,7 @@ export const SOURCE_TYPES: Record<string, { label: string; fields: FieldDef[] }>
     fields: [
       { key: 'url', label: 'Base URL', type: 'string', required: true, placeholder: 'https://docs.example.com/' },
       { key: 'sitemap_url', label: 'Sitemap URL', type: 'string', placeholder: 'https://docs.example.com/sitemap.xml', help: 'Discovers pages not linked in navigation; lastmod dates enable cheap change detection' },
+      { key: 'render_mode', label: 'Render mode', type: 'select', options: ['auto', 'http', 'browser'], help: 'auto (default): fetch raw HTML over HTTP first and fall back to Chromium only for JS-rendered pages; http: HTTP only; browser: always use Chromium' },
       { key: 'markdown_store', label: 'Store markdown in Postgres', type: 'boolean', help: 'Requires the top-level markdown store to be configured' },
     ],
   },

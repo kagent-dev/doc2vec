@@ -65,7 +65,9 @@ vi.mock('../database', () => ({
             checkHashStmt: { get: vi.fn() },
         }),
         insertVectorsSQLite: vi.fn(),
+        insertVectorsBatchSQLite: vi.fn(),
         storeChunkInQdrant: vi.fn().mockResolvedValue(undefined),
+        storeChunksInQdrant: vi.fn().mockResolvedValue(undefined),
         removeObsoleteChunksSQLite: vi.fn().mockReturnValue({ items: 0, chunks: 0 }),
         removeObsoleteChunksQdrant: vi.fn().mockResolvedValue({ items: 0, chunks: 0 }),
         removeObsoleteFilesSQLite: vi.fn().mockReturnValue({ items: 0, chunks: 0 }),
@@ -892,6 +894,8 @@ sources:
             vi.mocked(DatabaseManager.getChunkHashesByUrlSQLite).mockReturnValue(['stale-hash']);
             vi.mocked(DatabaseManager.removeChunksByUrlSQLite).mockClear();
             vi.mocked(DatabaseManager.insertVectorsSQLite).mockClear();
+            vi.mocked(DatabaseManager.insertVectorsBatchSQLite).mockClear();
+            vi.mocked(DatabaseManager.storeChunksInQdrant).mockClear();
         });
 
         it('throws and keeps existing chunks when an embedding fails', async () => {
@@ -905,7 +909,7 @@ sources:
             )).rejects.toThrow(/embedding failed for 1\/1 chunks/);
 
             expect(DatabaseManager.removeChunksByUrlSQLite).not.toHaveBeenCalled();
-            expect(DatabaseManager.insertVectorsSQLite).not.toHaveBeenCalled();
+            expect(DatabaseManager.insertVectorsBatchSQLite).not.toHaveBeenCalled();
         });
 
         it('propagates FatalEmbeddingError without deleting existing chunks', async () => {
@@ -921,11 +925,13 @@ sources:
             )).rejects.toThrow(FatalEmbeddingError);
 
             expect(DatabaseManager.removeChunksByUrlSQLite).not.toHaveBeenCalled();
-            expect(DatabaseManager.insertVectorsSQLite).not.toHaveBeenCalled();
+            expect(DatabaseManager.insertVectorsBatchSQLite).not.toHaveBeenCalled();
         });
 
-        it('replaces old chunks only after every embedding succeeded', async () => {
-            mockEmbeddingsCreate.mockResolvedValue({ data: [{ embedding: [0.1, 0.2] }] });
+        it('batches embeddings and replaces old chunks only after every embedding succeeded', async () => {
+            mockEmbeddingsCreate.mockImplementation(async ({ input }: { input: string[] }) => ({
+                data: input.map((_, index) => ({ index, embedding: [0.1 * (index + 1), 0.2] })),
+            }));
 
             const stored = await (instance as any).processChunksForUrl(
                 [makeChunk('chunk-aaaaaaaa', 'new content'), makeChunk('chunk-bbbbbbbb', 'more content')],
@@ -935,8 +941,54 @@ sources:
             );
 
             expect(stored).toBe(2);
+            expect(mockEmbeddingsCreate).toHaveBeenCalledTimes(1);
+            expect(mockEmbeddingsCreate.mock.calls[0][0].input).toEqual(['new content', 'more content']);
             expect(DatabaseManager.removeChunksByUrlSQLite).toHaveBeenCalledTimes(1);
-            expect(DatabaseManager.insertVectorsSQLite).toHaveBeenCalledTimes(2);
+            expect(DatabaseManager.insertVectorsBatchSQLite).toHaveBeenCalledTimes(1);
+            expect(vi.mocked(DatabaseManager.insertVectorsBatchSQLite).mock.calls[0][1]).toHaveLength(2);
+        });
+
+        it('falls back to per-chunk embeddings when a batch fails, and succeeds if retries pass', async () => {
+            mockEmbeddingsCreate
+                .mockRejectedValueOnce(new Error('transient batch failure'))
+                .mockResolvedValueOnce({ data: [{ index: 0, embedding: [0.1, 0.2] }] })
+                .mockResolvedValueOnce({ data: [{ index: 0, embedding: [0.3, 0.4] }] });
+
+            const stored = await (instance as any).processChunksForUrl(
+                [makeChunk('chunk-aaaaaaaa', 'chunk one'), makeChunk('chunk-bbbbbbbb', 'chunk two')],
+                'https://example.com/page',
+                dbConnection,
+                (instance as any).logger
+            );
+
+            expect(stored).toBe(2);
+            expect(mockEmbeddingsCreate).toHaveBeenCalledTimes(3);
+            expect(DatabaseManager.insertVectorsBatchSQLite).toHaveBeenCalledTimes(1);
+            expect(vi.mocked(DatabaseManager.insertVectorsBatchSQLite).mock.calls[0][1].map((i: any) => i.embedding))
+                .toEqual([[0.1, 0.2], [0.3, 0.4]]);
+        });
+
+        it('uses batched Qdrant upserts and preserves response index order', async () => {
+            vi.mocked(DatabaseManager.getChunkHashesByUrlQdrant).mockResolvedValueOnce([]);
+            mockEmbeddingsCreate.mockResolvedValueOnce({
+                data: [
+                    { index: 1, embedding: [2, 2] },
+                    { index: 0, embedding: [1, 1] },
+                ],
+            });
+            const qdrantConn = { type: 'qdrant', client: {}, collectionName: 'test' };
+
+            const stored = await (instance as any).processChunksForUrl(
+                [makeChunk('chunk-aaaaaaaa', 'first'), makeChunk('chunk-bbbbbbbb', 'second')],
+                'https://example.com/page',
+                qdrantConn,
+                (instance as any).logger
+            );
+
+            expect(stored).toBe(2);
+            expect(DatabaseManager.storeChunksInQdrant).toHaveBeenCalledTimes(1);
+            const items = vi.mocked(DatabaseManager.storeChunksInQdrant).mock.calls[0][1];
+            expect(items.map((i: any) => i.embedding)).toEqual([[1, 1], [2, 2]]);
         });
     });
 

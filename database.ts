@@ -75,6 +75,7 @@ export class DatabaseManager {
             }
 
             await this.createCollectionQdrant(qdrantClient, collectionName, logger, embeddingDimension, !!params.keyword_index);
+            await this.ensurePayloadIndexesQdrant(qdrantClient, collectionName, logger);
             const connection: QdrantDB = { client: qdrantClient, collectionName, type: 'qdrant' };
             if (params.keyword_index) {
                 connection.keywordIndex = await this.ensureKeywordVectorQdrant(qdrantClient, collectionName, logger);
@@ -266,6 +267,53 @@ export class DatabaseManager {
             logger.info(`Backfilled the keyword vector for ${updated} chunks in ${collectionName}`);
         }
         return updated;
+    }
+
+    // Payload fields filtered on every sync (hash lookups, URL deletions,
+    // metadata exclusion) and MCP query. Creating keyword/bool indexes turns
+    // full-collection payload scans into indexed lookups.
+    static readonly QDRANT_PAYLOAD_INDEXES: ReadonlyArray<{ field_name: string; field_schema: 'keyword' | 'bool' }> = [
+        { field_name: 'url', field_schema: 'keyword' },
+        { field_name: 'is_metadata', field_schema: 'bool' },
+        { field_name: 'product_name', field_schema: 'keyword' },
+        { field_name: 'version', field_schema: 'keyword' },
+        { field_name: 'repo', field_schema: 'keyword' },
+        { field_name: 'branch', field_schema: 'keyword' },
+    ];
+
+    /**
+     * Best-effort creation of Qdrant payload indexes for common filter fields.
+     * Checks `payload_schema` first so already-indexed collections cost a single
+     * metadata read and zero write requests.
+     */
+    static async ensurePayloadIndexesQdrant(qdrantClient: QdrantClient, collectionName: string, logger: Logger): Promise<number> {
+        if (typeof (qdrantClient as any)?.createPayloadIndex !== 'function') {
+            return 0;
+        }
+        try {
+            let existingSchema: Record<string, unknown> = {};
+            if (typeof (qdrantClient as any)?.getCollection === 'function') {
+                const info: any = await qdrantClient.getCollection(collectionName);
+                existingSchema = info?.payload_schema ?? {};
+            }
+            let created = 0;
+            for (const { field_name, field_schema } of DatabaseManager.QDRANT_PAYLOAD_INDEXES) {
+                if (existingSchema[field_name]) continue;
+                await qdrantClient.createPayloadIndex(collectionName, {
+                    field_name,
+                    field_schema,
+                    wait: true,
+                });
+                created++;
+            }
+            if (created > 0) {
+                logger.info(`Created ${created} payload index(es) on Qdrant collection ${collectionName}`);
+            }
+            return created;
+        } catch (error) {
+            logger.warn(`Could not ensure payload indexes on ${collectionName}:`, error);
+            return 0;
+        }
     }
 
     static async createCollectionQdrant(qdrantClient: QdrantClient, collectionName: string, logger: Logger, embeddingDimension: number, keywordIndex: boolean = false) {
@@ -600,71 +648,87 @@ export class DatabaseManager {
     }
 
     static insertVectorsSQLite(db: Database, chunk: DocumentChunk, embedding: number[], logger: Logger, chunkHash?: string) {
+        this.insertVectorsBatchSQLite(db, [{ chunk, embedding, hash: chunkHash }], logger);
+    }
+
+    /**
+     * Insert or update a batch of chunks in SQLite inside a single transaction,
+     * preparing statements once for the whole batch.
+     */
+    static insertVectorsBatchSQLite(
+        db: Database,
+        items: Array<{ chunk: DocumentChunk; embedding: number[]; hash?: string }>,
+        logger: Logger
+    ) {
+        if (items.length === 0) return;
         const { insertStmt, updateStmt, touchDateStmt, hasBranchColumn, hasRepoColumn } = this.prepareSQLiteStatements(db);
-        const hash = chunkHash || Utils.generateHash(chunk.content);
+        const now = new Date().toISOString();
 
         const transaction = db.transaction(() => {
-            // Use BigInt for true integer representation in SQLite vec0
-            const chunkIndex = BigInt(chunk.metadata.chunk_index | 0);
-            const totalChunks = BigInt(chunk.metadata.total_chunks | 0);
+            for (const { chunk, embedding, hash: chunkHash } of items) {
+                const hash = chunkHash || Utils.generateHash(chunk.content);
+                // Use BigInt for true integer representation in SQLite vec0
+                const chunkIndex = BigInt(chunk.metadata.chunk_index | 0);
+                const totalChunks = BigInt(chunk.metadata.total_chunks | 0);
 
-            try {
-                const insertValues: any[] = [
-                    new Float32Array(embedding),
-                    chunk.metadata.product_name,
-                    chunk.metadata.version
-                ];
+                try {
+                    const insertValues: any[] = [
+                        new Float32Array(embedding),
+                        chunk.metadata.product_name,
+                        chunk.metadata.version
+                    ];
 
-                if (hasBranchColumn) {
-                    insertValues.push(chunk.metadata.branch ?? '');
+                    if (hasBranchColumn) {
+                        insertValues.push(chunk.metadata.branch ?? '');
+                    }
+
+                    if (hasRepoColumn) {
+                        insertValues.push(chunk.metadata.repo ?? '');
+                    }
+
+                    insertValues.push(
+                        JSON.stringify(chunk.metadata.heading_hierarchy),
+                        chunk.metadata.section,
+                        chunk.metadata.chunk_id,
+                        chunk.content,
+                        chunk.metadata.url,
+                        hash,
+                        chunkIndex as any,
+                        totalChunks as any
+                    );
+
+                    insertStmt.run(...insertValues);
+                } catch (error) {
+                    const updateValues: any[] = [
+                        new Float32Array(embedding),
+                        chunk.metadata.product_name,
+                        chunk.metadata.version
+                    ];
+
+                    if (hasBranchColumn) {
+                        updateValues.push(chunk.metadata.branch ?? '');
+                    }
+
+                    if (hasRepoColumn) {
+                        updateValues.push(chunk.metadata.repo ?? '');
+                    }
+
+                    updateValues.push(
+                        JSON.stringify(chunk.metadata.heading_hierarchy),
+                        chunk.metadata.section,
+                        chunk.content,
+                        chunk.metadata.url,
+                        hash,
+                        chunkIndex as any,
+                        totalChunks as any,
+                        chunk.metadata.chunk_id
+                    );
+
+                    updateStmt.run(...updateValues);
                 }
 
-                if (hasRepoColumn) {
-                    insertValues.push(chunk.metadata.repo ?? '');
-                }
-
-                insertValues.push(
-                    JSON.stringify(chunk.metadata.heading_hierarchy),
-                    chunk.metadata.section,
-                    chunk.metadata.chunk_id,
-                    chunk.content,
-                    chunk.metadata.url,
-                    hash,
-                    chunkIndex as any,
-                    totalChunks as any
-                );
-
-                insertStmt.run(...insertValues);
-            } catch (error) {
-                const updateValues: any[] = [
-                    new Float32Array(embedding),
-                    chunk.metadata.product_name,
-                    chunk.metadata.version
-                ];
-
-                if (hasBranchColumn) {
-                    updateValues.push(chunk.metadata.branch ?? '');
-                }
-
-                if (hasRepoColumn) {
-                    updateValues.push(chunk.metadata.repo ?? '');
-                }
-
-                updateValues.push(
-                    JSON.stringify(chunk.metadata.heading_hierarchy),
-                    chunk.metadata.section,
-                    chunk.content,
-                    chunk.metadata.url,
-                    hash,
-                    chunkIndex as any,
-                    totalChunks as any,
-                    chunk.metadata.chunk_id
-                );
-
-                updateStmt.run(...updateValues);
+                touchDateStmt.run(chunk.metadata.chunk_id, now);
             }
-
-            touchDateStmt.run(chunk.metadata.chunk_id, new Date().toISOString());
         });
 
         transaction();
@@ -688,53 +752,73 @@ export class DatabaseManager {
         return Utils.isValidUuid(chunk_id) ? chunk_id : Utils.hashToUuid(chunk_id);
     }
 
+    static readonly QDRANT_UPSERT_BATCH_SIZE = 100;
+
     static async storeChunkInQdrant(db: QdrantDB, chunk: DocumentChunk, embedding: number[], chunkHash?: string) {
+        await this.storeChunksInQdrant(db, [{ chunk, embedding, hash: chunkHash }]);
+    }
+
+    /**
+     * Upsert a batch of chunks into Qdrant in slices of QDRANT_UPSERT_BATCH_SIZE
+     * instead of one HTTP round-trip per chunk.
+     */
+    static async storeChunksInQdrant(
+        db: QdrantDB,
+        items: Array<{ chunk: DocumentChunk; embedding: number[]; hash?: string }>
+    ) {
+        if (items.length === 0) return;
         const { client, collectionName } = db;
+        const createdAt = new Date().toISOString();
         try {
-            let pointId: string;
-            try {
-                pointId = DatabaseManager.qdrantPointId(chunk);
-            } catch (e) {
-                pointId = crypto.randomUUID();
-            }
-            
-            const hash = chunkHash || Utils.generateHash(chunk.content);
-            
-            // With a keyword index the point carries both vectors: the unnamed
-            // dense one (named "" in a vector map) and the BM25 one
-            const vector = db.keywordIndex
-                ? { '': embedding, [DatabaseManager.KEYWORD_VECTOR]: DatabaseManager.keywordDocument(chunk.content) }
-                : embedding;
+            const points = items.map(({ chunk, embedding, hash: chunkHash }) => {
+                let pointId: string;
+                try {
+                    pointId = DatabaseManager.qdrantPointId(chunk);
+                } catch (e) {
+                    pointId = crypto.randomUUID();
+                }
 
-            const pointItem = {
-                id: pointId,
-                vector,
-                payload: {
-                    content: chunk.content,
-                    product_name: chunk.metadata.product_name,
-                    version: chunk.metadata.version,
-                    branch: chunk.metadata.branch,
-                    repo: chunk.metadata.repo,
-                    heading_hierarchy: chunk.metadata.heading_hierarchy,
-                    section: chunk.metadata.section,
-                    url: chunk.metadata.url,
-                    hash: hash,
-                    original_chunk_id: chunk.metadata.chunk_id,
-                    chunk_index: chunk.metadata.chunk_index,
-                    total_chunks: chunk.metadata.total_chunks,
-                    created_at: new Date().toISOString(),
-                },
-            };
+                const hash = chunkHash || Utils.generateHash(chunk.content);
 
-            await client.upsert(collectionName, {
-                wait: true,
-                points: [pointItem],
+                // With a keyword index the point carries both vectors: the unnamed
+                // dense one (named "" in a vector map) and the BM25 one
+                const vector = db.keywordIndex
+                    ? { '': embedding, [DatabaseManager.KEYWORD_VECTOR]: DatabaseManager.keywordDocument(chunk.content) }
+                    : embedding;
+
+                return {
+                    id: pointId,
+                    vector,
+                    payload: {
+                        content: chunk.content,
+                        product_name: chunk.metadata.product_name,
+                        version: chunk.metadata.version,
+                        branch: chunk.metadata.branch,
+                        repo: chunk.metadata.repo,
+                        heading_hierarchy: chunk.metadata.heading_hierarchy,
+                        section: chunk.metadata.section,
+                        url: chunk.metadata.url,
+                        hash: hash,
+                        original_chunk_id: chunk.metadata.chunk_id,
+                        chunk_index: chunk.metadata.chunk_index,
+                        total_chunks: chunk.metadata.total_chunks,
+                        created_at: createdAt,
+                    },
+                };
             });
+
+            for (let i = 0; i < points.length; i += DatabaseManager.QDRANT_UPSERT_BATCH_SIZE) {
+                await client.upsert(collectionName, {
+                    wait: true,
+                    points: points.slice(i, i + DatabaseManager.QDRANT_UPSERT_BATCH_SIZE),
+                });
+            }
         } catch (error) {
             // Rethrow so the failure propagates to the top-level handler and the
             // job exits non-zero. Swallowing here previously let a sync "succeed"
             // while chunks silently failed to store (e.g. Qdrant disk full).
-            console.error(`Error storing chunk in Qdrant (collection ${collectionName}, url ${chunk.metadata.url}):`, error);
+            const firstUrl = items[0]?.chunk.metadata.url;
+            console.error(`Error storing chunk(s) in Qdrant (collection ${collectionName}, url ${firstUrl}):`, error);
             throw error;
         }
     }
@@ -911,32 +995,38 @@ export class DatabaseManager {
     static async getStoredUrlsByPrefixQdrant(db: QdrantDB, urlPrefix: string): Promise<string[]> {
         const { client, collectionName } = db;
         try {
-            const response = await client.scroll(collectionName, {
-                limit: 10000,
-                with_payload: { include: ['url'] },
-                with_vector: false,
-                filter: {
-                    must: [
-                        {
-                            key: 'url',
-                            match: { text: urlPrefix }
-                        }
-                    ],
-                    must_not: [
-                        {
-                            key: 'is_metadata',
-                            match: { value: true }
-                        }
-                    ]
-                }
-            });
+            const filter = {
+                must: [
+                    {
+                        key: 'url',
+                        match: { text: urlPrefix }
+                    }
+                ],
+                must_not: [
+                    {
+                        key: 'is_metadata',
+                        match: { value: true }
+                    }
+                ]
+            };
             const urls = new Set<string>();
-            for (const point of response.points) {
-                const url = (point as any).payload?.url as string;
-                if (url && url.startsWith(urlPrefix)) {
-                    urls.add(url);
+            let offset: any = undefined;
+            do {
+                const response = await client.scroll(collectionName, {
+                    limit: 1000,
+                    offset,
+                    with_payload: { include: ['url'] },
+                    with_vector: false,
+                    filter
+                });
+                for (const point of response.points ?? []) {
+                    const url = (point as any).payload?.url as string;
+                    if (url && url.startsWith(urlPrefix)) {
+                        urls.add(url);
+                    }
                 }
-            }
+                offset = response.next_page_offset;
+            } while (offset !== null && offset !== undefined);
             return Array.from(urls);
         } catch (error) {
             return [];
@@ -960,29 +1050,37 @@ export class DatabaseManager {
     static async getChunkHashesByUrlQdrant(db: QdrantDB, url: string): Promise<string[]> {
         const { client, collectionName } = db;
         try {
-            const response = await client.scroll(collectionName, {
-                limit: 10000,
-                with_payload: { include: ['hash'] },
-                with_vector: false,
-                filter: {
-                    must: [
-                        {
-                            key: 'url',
-                            match: { value: url }
-                        }
-                    ],
-                    must_not: [
-                        {
-                            key: 'is_metadata',
-                            match: { value: true }
-                        }
-                    ]
+            const filter = {
+                must: [
+                    {
+                        key: 'url',
+                        match: { value: url }
+                    }
+                ],
+                must_not: [
+                    {
+                        key: 'is_metadata',
+                        match: { value: true }
+                    }
+                ]
+            };
+            const hashes: string[] = [];
+            let offset: any = undefined;
+            do {
+                const response = await client.scroll(collectionName, {
+                    limit: 1000,
+                    offset,
+                    with_payload: { include: ['hash'] },
+                    with_vector: false,
+                    filter
+                });
+                for (const point of response.points ?? []) {
+                    const hash = (point as any).payload?.hash as string;
+                    if (hash) hashes.push(hash);
                 }
-            });
-            return response.points
-                .map((point: any) => point.payload?.hash as string)
-                .filter(Boolean)
-                .sort();
+                offset = response.next_page_offset;
+            } while (offset !== null && offset !== undefined);
+            return hashes.sort();
         } catch (error) {
             // On error, return empty array so the caller treats it as "changed" (safe default)
             return [];

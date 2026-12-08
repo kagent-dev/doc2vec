@@ -2020,24 +2020,63 @@ export class Doc2Vec {
             return 0;
         }
 
-        // 4. Content changed — embed all new chunks BEFORE touching stored
-        // data, so an embedding failure (e.g. a bad API key) can't delete the
-        // existing chunks and then store nothing back. Throwing here also
+        // 4. Content changed — embed all new chunks in batches BEFORE touching
+        // stored data, so an embedding failure (e.g. a bad API key) can't delete
+        // the existing chunks and then store nothing back. Throwing here also
         // signals the caller that the item failed: for websites that means the
         // ETag/lastmod is not stored and the page is retried next run.
         const chunkProgress = logger.progress(`Embedding chunks for ${url}`, chunks.length);
-        const embedded: number[][] = [];
+        const embedded: number[][] = new Array(chunks.length);
         let failedEmbeddings = 0;
 
+        // Group chunks into batches bounded by item count and total characters
+        // (staying well under provider per-request token limits).
+        const batches: Array<Array<{ index: number; chunk: DocumentChunk }>> = [];
+        let currentBatch: Array<{ index: number; chunk: DocumentChunk }> = [];
+        let currentBatchChars = 0;
         for (let i = 0; i < chunks.length; i++) {
-            const chunk = chunks[i];
-            const chunkId = chunk.metadata.chunk_id.substring(0, 8) + '...';
+            const chunkChars = Math.min(chunks[i].content.length, Doc2Vec.MAX_EMBEDDING_CHARS);
+            if (
+                currentBatch.length > 0 &&
+                (currentBatch.length >= Doc2Vec.EMBEDDING_BATCH_MAX_ITEMS ||
+                    currentBatchChars + chunkChars > Doc2Vec.EMBEDDING_BATCH_MAX_CHARS)
+            ) {
+                batches.push(currentBatch);
+                currentBatch = [];
+                currentBatchChars = 0;
+            }
+            currentBatch.push({ index: i, chunk: chunks[i] });
+            currentBatchChars += chunkChars;
+        }
+        if (currentBatch.length > 0) {
+            batches.push(currentBatch);
+        }
 
-            const embeddings = await this.createEmbeddings([chunk.content]);
-            if (embeddings.length > 0) {
-                embedded[i] = embeddings[0];
-                chunkProgress.update(1, `Embedded chunk ${chunkId}`);
+        for (const batch of batches) {
+            const batchEmbeddings = await this.createEmbeddings(batch.map(b => b.chunk.content));
+            if (batchEmbeddings.length === batch.length) {
+                for (let k = 0; k < batch.length; k++) {
+                    embedded[batch[k].index] = batchEmbeddings[k];
+                }
+                chunkProgress.update(batch.length, `Embedded ${batch.length} chunk(s)`);
+            } else if (batch.length > 1) {
+                // Fall back to per-chunk requests for this batch so one problematic
+                // chunk doesn't fail the rest, while still surfacing any failure.
+                logger.warn(`Batch embedding of ${batch.length} chunks failed for ${url}; retrying individually`);
+                for (const entry of batch) {
+                    const chunkId = entry.chunk.metadata.chunk_id.substring(0, 8) + '...';
+                    const single = await this.createEmbeddings([entry.chunk.content]);
+                    if (single.length > 0) {
+                        embedded[entry.index] = single[0];
+                        chunkProgress.update(1, `Embedded chunk ${chunkId}`);
+                    } else {
+                        failedEmbeddings++;
+                        logger.error(`Embedding failed for chunk: ${chunkId}`);
+                        chunkProgress.update(1, `Failed to embed chunk ${chunkId}`);
+                    }
+                }
             } else {
+                const chunkId = batch[0].chunk.metadata.chunk_id.substring(0, 8) + '...';
                 failedEmbeddings++;
                 logger.error(`Embedding failed for chunk: ${chunkId}`);
                 chunkProgress.update(1, `Failed to embed chunk ${chunkId}`);
@@ -2052,7 +2091,7 @@ export class Doc2Vec {
             );
         }
 
-        // 5. All embeddings succeeded — delete the old chunks and insert the new set
+        // 5. All embeddings succeeded — delete the old chunks and insert the new set in one batch
         if (existingHashesSorted.length > 0) {
             logger.info(`Content changed for ${url} (${existingHashesSorted.length} old chunks → ${chunks.length} new chunks), replacing all`);
             if (dbConnection.type === 'sqlite') {
@@ -2066,18 +2105,18 @@ export class Doc2Vec {
             this.counters.items_new++;
         }
 
-        for (let i = 0; i < chunks.length; i++) {
-            const chunk = chunks[i];
-            const chunkHash = newHashes[i];
-            const chunkId = chunk.metadata.chunk_id.substring(0, 8) + '...';
+        const batchItems = chunks.map((chunk, i) => ({
+            chunk,
+            embedding: embedded[i],
+            hash: newHashes[i],
+        }));
 
-            if (dbConnection.type === 'sqlite') {
-                DatabaseManager.insertVectorsSQLite(dbConnection.db, chunk, embedded[i], logger, chunkHash);
-                logger.debug(`Stored chunk ${chunkId} in SQLite`);
-            } else if (dbConnection.type === 'qdrant') {
-                await DatabaseManager.storeChunkInQdrant(dbConnection, chunk, embedded[i], chunkHash);
-                logger.debug(`Stored chunk ${chunkId} in Qdrant (${dbConnection.collectionName})`);
-            }
+        if (dbConnection.type === 'sqlite') {
+            DatabaseManager.insertVectorsBatchSQLite(dbConnection.db, batchItems, logger);
+            logger.debug(`Stored ${chunks.length} chunk(s) in SQLite for ${url}`);
+        } else if (dbConnection.type === 'qdrant') {
+            await DatabaseManager.storeChunksInQdrant(dbConnection, batchItems);
+            logger.debug(`Stored ${chunks.length} chunk(s) in Qdrant (${dbConnection.collectionName}) for ${url}`);
         }
 
         chunkProgress.complete();
@@ -2092,6 +2131,8 @@ export class Doc2Vec {
     private static readonly MAX_EMBEDDING_TOKENS = 8191;
     private static readonly CHARS_PER_TOKEN = 4;
     private static readonly MAX_EMBEDDING_CHARS = Doc2Vec.MAX_EMBEDDING_TOKENS * Doc2Vec.CHARS_PER_TOKEN;
+    private static readonly EMBEDDING_BATCH_MAX_ITEMS = 64;
+    private static readonly EMBEDDING_BATCH_MAX_CHARS = 240_000;
 
     private async createEmbeddings(texts: string[]): Promise<number[][]> {
         const logger = this.logger.child('embeddings');
@@ -2119,7 +2160,10 @@ export class Doc2Vec {
                 input: safeTexts,
             }, { timeout: 60000 });
             logger.debug(`Successfully created ${response.data.length} embeddings`);
-            return response.data.map(d => d.embedding);
+            const ordered = response.data.every((d: any) => typeof d.index === 'number')
+                ? response.data.slice().sort((a: any, b: any) => a.index - b.index)
+                : response.data;
+            return ordered.map(d => d.embedding);
         } catch (error: any) {
             logger.error('Failed to create embeddings:', error);
             // An auth rejection is permanent: every later request in this run
