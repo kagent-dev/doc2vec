@@ -1965,5 +1965,46 @@ describe('Qdrant aliases', () => {
             expect(client.scroll).toHaveBeenCalledTimes(2);
             expect(hashes).toEqual(['h1', 'h2']);
         });
+
+        it('retries transient Qdrant fetch failed errors once and succeeds', async () => {
+            const savedDelays = DatabaseManager.qdrantRetryDelaysMs;
+            DatabaseManager.qdrantRetryDelaysMs = [0, 0];
+            try {
+                const client = {
+                    scroll: vi.fn()
+                        .mockRejectedValueOnce(new TypeError('fetch failed'))
+                        .mockResolvedValueOnce({ points: [], next_page_offset: null }),
+                    delete: vi.fn(),
+                };
+                const qdrantDb: QdrantDB = { client, collectionName: 'docs', type: 'qdrant' };
+                const res = await DatabaseManager.removeObsoleteChunksQdrant(qdrantDb, new Set(), 'https://example.com/', testLogger);
+                expect(client.scroll).toHaveBeenCalledTimes(2);
+                expect(res).toEqual({ items: 0, chunks: 0 });
+            } finally {
+                DatabaseManager.qdrantRetryDelaysMs = savedDelays;
+            }
+        });
+
+        it('does not retry non-transient Qdrant HTTP errors', async () => {
+            const savedDelays = DatabaseManager.qdrantRetryDelaysMs;
+            DatabaseManager.qdrantRetryDelaysMs = [0, 0];
+            try {
+                const err = Object.assign(new Error('disk full'), { status: 500 });
+                const client = {
+                    upsert: vi.fn().mockRejectedValue(err),
+                };
+                const qdrantDb: QdrantDB = { client, collectionName: 'docs', type: 'qdrant' };
+                await expect(DatabaseManager.storeChunksInQdrant(qdrantDb, [{
+                    chunk: {
+                        content: 'hello',
+                        metadata: { product_name: 'p', version: '1', heading_hierarchy: [], section: '', chunk_id: 'c1', url: 'https://example.com/', chunk_index: 0, total_chunks: 1 },
+                    },
+                    embedding: [0.1, 0.2],
+                }])).rejects.toThrow('disk full');
+                expect(client.upsert).toHaveBeenCalledTimes(1);
+            } finally {
+                DatabaseManager.qdrantRetryDelaysMs = savedDelays;
+            }
+        });
     });
 });

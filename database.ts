@@ -112,6 +112,55 @@ export class DatabaseManager {
         });
     }
 
+    static readonly QDRANT_TRANSIENT_ERROR_CODES = new Set([
+        'UND_ERR_SOCKET',
+        'UND_ERR_CONNECT_TIMEOUT',
+        'UND_ERR_HEADERS_TIMEOUT',
+        'ECONNRESET',
+        'EPIPE',
+        'ETIMEDOUT',
+    ]);
+
+    static qdrantRetryDelaysMs: number[] = [250, 1000];
+
+    /**
+     * Detect transient HTTP/socket transport errors (e.g., Node undici reusing a
+     * keep-alive socket right as Qdrant's actix-web closes it after its 5s idle
+     * timeout, surfacing as `TypeError: fetch failed`). Never retries HTTP 4xx/5xx
+     * logical errors such as disk-full or invalid schema.
+     */
+    static isTransientQdrantError(error: unknown): boolean {
+        if (!error || typeof error !== 'object') return false;
+        const err = error as any;
+        if (typeof err.status === 'number' && err.status >= 400) return false;
+        const code = err.code ?? err.cause?.code;
+        if (typeof code === 'string' && DatabaseManager.QDRANT_TRANSIENT_ERROR_CODES.has(code)) {
+            return true;
+        }
+        const msg = `${err.message ?? ''} ${err.cause?.message ?? ''}`.toLowerCase();
+        return msg.includes('fetch failed') || msg.includes('other side closed') || msg.includes('socket hang up');
+    }
+
+    static async retryTransientQdrant<T>(op: () => Promise<T>, logger?: Logger, label?: string): Promise<T> {
+        let lastError: unknown;
+        for (let attempt = 0; attempt <= DatabaseManager.qdrantRetryDelaysMs.length; attempt++) {
+            try {
+                return await op();
+            } catch (error) {
+                lastError = error;
+                if (attempt >= DatabaseManager.qdrantRetryDelaysMs.length || !DatabaseManager.isTransientQdrantError(error)) {
+                    throw error;
+                }
+                const delayMs = DatabaseManager.qdrantRetryDelaysMs[attempt];
+                logger?.warn(`Transient Qdrant error${label ? ` during ${label}` : ''} (${error instanceof Error ? error.message : String(error)}); retrying in ${delayMs}ms...`);
+                if (delayMs > 0) {
+                    await new Promise(resolve => setTimeout(resolve, delayMs));
+                }
+            }
+        }
+        throw lastError;
+    }
+
     static readonly DEFAULT_ALIAS_MIN_RATIO = 0.5;
 
     /** The collection `name` is an alias of, or undefined when it is not an alias. */
@@ -808,10 +857,15 @@ export class DatabaseManager {
             });
 
             for (let i = 0; i < points.length; i += DatabaseManager.QDRANT_UPSERT_BATCH_SIZE) {
-                await client.upsert(collectionName, {
-                    wait: true,
-                    points: points.slice(i, i + DatabaseManager.QDRANT_UPSERT_BATCH_SIZE),
-                });
+                const slice = points.slice(i, i + DatabaseManager.QDRANT_UPSERT_BATCH_SIZE);
+                await DatabaseManager.retryTransientQdrant(
+                    () => client.upsert(collectionName, {
+                        wait: true,
+                        points: slice,
+                    }),
+                    undefined,
+                    `upsert(${collectionName})`
+                );
             }
         } catch (error) {
             // Rethrow so the failure propagates to the top-level handler and the
@@ -881,13 +935,18 @@ export class DatabaseManager {
             const obsoleteUrls = new Set<string>();
             let offset: any = undefined;
             do {
-                const response = await client.scroll(collectionName, {
-                    limit: 1000,
-                    offset,
-                    with_payload: true,
-                    with_vector: false,
-                    filter
-                });
+                const currentOffset = offset;
+                const response: any = await DatabaseManager.retryTransientQdrant(
+                    () => client.scroll(collectionName, {
+                        limit: 1000,
+                        offset: currentOffset,
+                        with_payload: true,
+                        with_vector: false,
+                        filter
+                    }),
+                    logger,
+                    `scroll(${collectionName})`
+                );
 
                 for (const point of response.points) {
                     const url = point.payload?.url;
@@ -905,9 +964,13 @@ export class DatabaseManager {
             } while (offset !== null && offset !== undefined);
 
             if (obsoletePointIds.length > 0) {
-                await client.delete(collectionName, {
-                    points: obsoletePointIds,
-                });
+                await DatabaseManager.retryTransientQdrant(
+                    () => client.delete(collectionName, {
+                        points: obsoletePointIds,
+                    }),
+                    logger,
+                    `delete(${collectionName})`
+                );
                 logger.info(`Deleted ${obsoletePointIds.length} obsolete chunks from Qdrant for URL ${urlPrefix}`);
             } else {
                 logger.info(`No obsolete chunks to delete from Qdrant for URL ${urlPrefix}`);
@@ -968,7 +1031,11 @@ export class DatabaseManager {
             } catch {
                 // Count is informational only — never fail the delete over it
             }
-            await client.delete(collectionName, { filter });
+            await DatabaseManager.retryTransientQdrant(
+                () => client.delete(collectionName, { filter }),
+                logger,
+                `delete(${collectionName})`
+            );
             logger.info(`Deleted chunks from Qdrant for URL ${url}`);
             return deletedCount;
         } catch (error) {
@@ -1012,13 +1079,18 @@ export class DatabaseManager {
             const urls = new Set<string>();
             let offset: any = undefined;
             do {
-                const response = await client.scroll(collectionName, {
-                    limit: 1000,
-                    offset,
-                    with_payload: { include: ['url'] },
-                    with_vector: false,
-                    filter
-                });
+                const currentOffset = offset;
+                const response: any = await DatabaseManager.retryTransientQdrant(
+                    () => client.scroll(collectionName, {
+                        limit: 1000,
+                        offset: currentOffset,
+                        with_payload: { include: ['url'] },
+                        with_vector: false,
+                        filter
+                    }),
+                    undefined,
+                    `scroll(${collectionName})`
+                );
                 for (const point of response.points ?? []) {
                     const url = (point as any).payload?.url as string;
                     if (url && url.startsWith(urlPrefix)) {
@@ -1067,13 +1139,18 @@ export class DatabaseManager {
             const hashes: string[] = [];
             let offset: any = undefined;
             do {
-                const response = await client.scroll(collectionName, {
-                    limit: 1000,
-                    offset,
-                    with_payload: { include: ['hash'] },
-                    with_vector: false,
-                    filter
-                });
+                const currentOffset = offset;
+                const response: any = await DatabaseManager.retryTransientQdrant(
+                    () => client.scroll(collectionName, {
+                        limit: 1000,
+                        offset: currentOffset,
+                        with_payload: { include: ['hash'] },
+                        with_vector: false,
+                        filter
+                    }),
+                    undefined,
+                    `scroll(${collectionName})`
+                );
                 for (const point of response.points ?? []) {
                     const hash = (point as any).payload?.hash as string;
                     if (hash) hashes.push(hash);
@@ -1207,13 +1284,18 @@ export class DatabaseManager {
             const obsoleteUrls = new Set<string>();
             let offset: any = undefined;
             do {
-                const response = await client.scroll(collectionName, {
-                    limit: 1000,
-                    offset,
-                    with_payload: true,
-                    with_vector: false,
-                    filter
-                });
+                const currentOffset = offset;
+                const response: any = await DatabaseManager.retryTransientQdrant(
+                    () => client.scroll(collectionName, {
+                        limit: 1000,
+                        offset: currentOffset,
+                        with_payload: true,
+                        with_vector: false,
+                        filter
+                    }),
+                    logger,
+                    `scroll(${collectionName})`
+                );
 
                 for (const point of response.points) {
                     const url = point.payload?.url;
@@ -1248,9 +1330,13 @@ export class DatabaseManager {
             } while (offset !== null && offset !== undefined);
 
             if (obsoletePointIds.length > 0) {
-                await client.delete(collectionName, {
-                    points: obsoletePointIds,
-                });
+                await DatabaseManager.retryTransientQdrant(
+                    () => client.delete(collectionName, {
+                        points: obsoletePointIds,
+                    }),
+                    logger,
+                    `delete(${collectionName})`
+                );
                 logger.info(`Deleted ${obsoletePointIds.length} obsolete chunks from Qdrant for URL prefix ${urlPrefix}`);
             } else {
                 logger.info(`No obsolete chunks to delete from Qdrant for URL prefix ${urlPrefix}`);
