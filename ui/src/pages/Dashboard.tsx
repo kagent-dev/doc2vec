@@ -26,12 +26,20 @@ export default function Dashboard() {
           <p className="text-sm text-ink-secondary">
             <span className="font-medium text-accent">● {running.length} config{running.length > 1 ? 's' : ''} syncing now</span>
             {' — '}
-            {running.map((c, i) => (
-              <span key={c.id}>
-                {i > 0 && ', '}
-                <Link to={`/runs/${c.last_run!.id}`} className="text-accent hover:underline">{c.name}</Link>
-              </span>
-            ))}
+            {running.map((c, i) => {
+              const p = c.last_run?.stats?.progress;
+              return (
+                <span key={c.id}>
+                  {i > 0 && ', '}
+                  <Link to={`/runs/${c.last_run!.id}`} className="text-accent hover:underline">{c.name}</Link>
+                  {p && p.total > 0 && (
+                    <span className="ml-1.5 text-xs text-ink-muted tabular-nums">
+                      ({p.completed}/{p.total}{p.current ? ` · ${p.current.product_name}` : ''})
+                    </span>
+                  )}
+                </span>
+              );
+            })}
           </p>
         </div>
       )}
@@ -104,9 +112,15 @@ export default function Dashboard() {
                     <>
                       <RunStatusBadge status={config.last_run.status} />
                       <span className="text-xs text-ink-muted" title={formatTime(config.last_run.queued_at)}>
-                        {relativeTime(config.last_run.finished_at ?? config.last_run.queued_at)}
-                        {config.last_run.finished_at && config.last_run.started_at &&
-                          ` · ${runDuration(config.last_run.started_at, config.last_run.finished_at)}`}
+                        {config.last_run.status === 'running' && config.last_run.stats?.progress && config.last_run.stats.progress.total > 0
+                          ? `${config.last_run.stats.progress.completed}/${config.last_run.stats.progress.total} sources`
+                          : (
+                            <>
+                              {relativeTime(config.last_run.finished_at ?? config.last_run.queued_at)}
+                              {config.last_run.finished_at && config.last_run.started_at &&
+                                ` · ${runDuration(config.last_run.started_at, config.last_run.finished_at)}`}
+                            </>
+                          )}
                       </span>
                     </>
                   ) : (

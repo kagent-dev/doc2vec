@@ -58,6 +58,11 @@ export default function RunDetail() {
   if (!run) return <p className="text-ink-muted">Loading…</p>;
 
   const active = run.status === 'queued' || run.status === 'running';
+  const progress = run.status === 'running' ? run.stats?.progress : undefined;
+  const progressRemaining = progress ? Math.max(0, progress.total - progress.completed) : 0;
+  const progressPct = progress && progress.total > 0
+    ? Math.min(100, Math.round((progress.completed / progress.total) * 100))
+    : 0;
 
   // Clicking a header sorts ascending, again descending, a third time restores config order
   const sortHeader = (label: string, key: SourceSortKey) => (
@@ -102,7 +107,7 @@ export default function RunDetail() {
             ['Trigger', run.requested_sources?.length ? `${run.trigger} (partial)` : run.trigger],
             ['Queued', formatTime(run.queued_at)],
             ['Started', formatTime(run.started_at)],
-            ['Duration', active ? '…' : runDuration(run.started_at, run.finished_at)],
+            ['Duration', run.status === 'running' && run.started_at ? runDuration(run.started_at, new Date().toISOString()) : active ? '…' : runDuration(run.started_at, run.finished_at)],
             ['Exit code', run.exit_code === null ? '—' : String(run.exit_code)],
             ['Warnings', String(run.stats?.warn_count ?? 0)],
             ['Errors', String(run.stats?.error_count ?? 0)],
@@ -113,6 +118,41 @@ export default function RunDetail() {
             </div>
           ))}
         </dl>
+        {progress && progress.total > 0 && (
+          <div className="mt-4 rounded-lg border border-edge bg-surface p-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+              <div className="font-medium text-ink-secondary tabular-nums">
+                {progress.completed} / {progress.total} source{progress.total === 1 ? '' : 's'} processed
+                <span className="ml-2 font-normal text-ink-muted">
+                  ({progressRemaining} remaining)
+                </span>
+              </div>
+              <span className="text-xs font-medium text-ink-muted tabular-nums">{progressPct}%</span>
+            </div>
+            <div
+              className="mt-2 h-2 w-full overflow-hidden rounded-full bg-edge"
+              role="progressbar"
+              aria-valuenow={progress.completed}
+              aria-valuemin={0}
+              aria-valuemax={progress.total}
+            >
+              <div
+                className="h-full rounded-full bg-accent transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            {progress.current && (
+              <p className="mt-2 flex items-center gap-2 text-xs text-ink-muted">
+                <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-accent" aria-hidden />
+                <span>
+                  Syncing <span className="font-medium text-ink-secondary">{progress.current.product_name}</span>
+                  {' '}
+                  ({progress.current.type}{progress.current.version ? ` · ${progress.current.version}` : ''})
+                </span>
+              </p>
+            )}
+          </div>
+        )}
         {run.requested_sources && run.requested_sources.length > 0 && (
           <p className="mt-2 text-sm text-ink-secondary">
             <span className="text-xs uppercase tracking-wide text-ink-muted">Selected sources</span>{' '}

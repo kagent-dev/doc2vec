@@ -59,6 +59,13 @@ function makeStore() {
             runs.set(runId, run);
             return run;
         }),
+        updateRunStats: vi.fn(async (runId: number, stats: any) => {
+            const existing = runs.get(runId);
+            if (!existing || existing.status !== 'running') return null;
+            const run = { ...existing, stats };
+            runs.set(runId, run);
+            return run;
+        }),
         finishRun: vi.fn(async (runId: number, outcome: any) => {
             const run = {
                 ...runs.get(runId)!,
@@ -257,5 +264,58 @@ describe('JobRunner', () => {
     it('rejects runs for configs with parse errors', async () => {
         const runner = makeRunner('');
         await expect(runner.enqueue(makeConfig(1, { parse_error: 'bad yaml' }), 'manual')).rejects.toThrow(/invalid/);
+    });
+
+    it('persists and emits live source progress on source-start and source-complete events', async () => {
+        const runner = makeRunner(`
+            console.log(JSON.stringify({ ts: '2026-12-08T10:00:00.000Z', event: 'source-start', index: 0, total: 2, product_name: 'istio', type: 'website', version: 'latest' }));
+            console.log(JSON.stringify({ ts: '2026-12-08T10:00:01.000Z', event: 'source-complete', index: 0, total: 2, source: { product_name: 'istio', type: 'website', version: 'latest', duration_ms: 1000, ok: true } }));
+            console.log(JSON.stringify({ ts: '2026-12-08T10:00:01.100Z', event: 'source-start', index: 1, total: 2, product_name: 'helm', type: 'website', version: 'latest' }));
+            console.log(JSON.stringify({ ts: '2026-12-08T10:00:02.000Z', event: 'source-complete', index: 1, total: 2, source: { product_name: 'helm', type: 'website', version: 'latest', duration_ms: 900, ok: true } }));
+            console.log(JSON.stringify({ event: 'run-summary', sources: [
+                { product_name: 'istio', type: 'website', version: 'latest', duration_ms: 1000, ok: true },
+                { product_name: 'helm', type: 'website', version: 'latest', duration_ms: 900, ok: true },
+            ] }));
+        `);
+        const config = makeConfig(1, {
+            source_summary: [
+                { product_name: 'istio', type: 'website', version: 'latest' },
+                { product_name: 'helm', type: 'website', version: 'latest' },
+            ],
+        });
+        const run = await runner.enqueue(config, 'manual');
+        const finished = await waitForRun(store, run.id);
+
+        expect(finished.status).toBe('succeeded');
+        // Incremental stats were persisted while running (initial 0/2 + 2 starts + 2 completes)
+        const progressSnapshots = store.updateRunStats.mock.calls.map((c: any) => c[1].progress);
+        expect(progressSnapshots[0]).toEqual({ completed: 0, total: 2, current: null });
+        expect(progressSnapshots.some((p: any) => p.completed === 0 && p.total === 2 && p.current?.product_name === 'istio')).toBe(true);
+        expect(progressSnapshots.some((p: any) => p.completed === 1 && p.total === 2 && p.current === null)).toBe(true);
+        expect(progressSnapshots.some((p: any) => p.completed === 1 && p.total === 2 && p.current?.product_name === 'helm')).toBe(true);
+        expect(progressSnapshots.some((p: any) => p.completed === 2 && p.total === 2 && p.current === null)).toBe(true);
+        // Final run record clears progress and keeps final sources
+        expect(finished.stats.progress).toBeUndefined();
+        expect(finished.stats.sources).toHaveLength(2);
+    });
+
+    it('preserves already-completed sources in final stats if canceled before run-summary', async () => {
+        const runner = makeRunner(`
+            console.log(JSON.stringify({ ts: '2026-12-08T10:00:00.000Z', event: 'source-complete', index: 0, total: 2, source: { product_name: 'istio', type: 'website', version: 'latest', duration_ms: 500, ok: true } }));
+            setTimeout(() => {}, 30000);
+        `);
+        const run = await runner.enqueue(makeConfig(1), 'manual');
+        // Wait for the first source-complete event to be recorded
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && store.updateRunStats.mock.calls.length === 0) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        await runner.cancel(run.id);
+        const finished = await waitForRun(store, run.id);
+
+        expect(finished.status).toBe('canceled');
+        expect(finished.stats.sources).toHaveLength(1);
+        expect(finished.stats.sources![0].product_name).toBe('istio');
+        expect(finished.stats.progress).toBeUndefined();
     });
 });

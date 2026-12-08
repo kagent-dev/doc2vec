@@ -54,10 +54,20 @@ export default function RunsTable({ runs, showConfig = false, configNames }: {
               </td>
               <td className="py-2.5 pr-4 text-ink-secondary">{formatTime(run.started_at ?? run.queued_at)}</td>
               <td className="py-2.5 pr-4 text-ink-secondary">
-                {run.status === 'running' || run.status === 'queued' ? '…' : runDuration(run.started_at, run.finished_at)}
+                {run.status === 'running' && run.started_at
+                  ? runDuration(run.started_at, new Date().toISOString())
+                  : run.status === 'queued'
+                    ? '…'
+                    : runDuration(run.started_at, run.finished_at)}
               </td>
               <td className="max-w-md truncate py-2.5 text-ink-muted" title={run.error ?? undefined}>
-                {run.error ?? (run.stats?.sources ? `${run.stats.sources.length} source(s)` : '')}
+                {run.error ?? (
+                  run.status === 'running' && run.stats?.progress && run.stats.progress.total > 0
+                    ? `${run.stats.progress.completed} / ${run.stats.progress.total} sources${run.stats.progress.current ? ` · ${run.stats.progress.current.product_name}` : ''}`
+                    : run.stats?.sources
+                      ? `${run.stats.sources.length} source(s)`
+                      : ''
+                )}
               </td>
             </tr>
           ))}

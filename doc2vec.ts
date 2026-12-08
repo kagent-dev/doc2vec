@@ -219,9 +219,17 @@ export class Doc2Vec {
 
         const runStats: SourceRunStats[] = [];
 
-        for (const sourceConfig of sources) {
+        for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
+            const sourceConfig = sources[sourceIndex];
             const sourceLogger = this.logger.child(`source:${sourceConfig.product_name}`);
 
+            this.logger.event('source-start', {
+                index: sourceIndex,
+                total: sources.length,
+                product_name: sourceConfig.product_name,
+                type: sourceConfig.type,
+                version: sourceConfig.version,
+            });
             sourceLogger.info(`Processing ${sourceConfig.type} source for ${sourceConfig.product_name}@${sourceConfig.version}`);
 
             const startTime = Date.now();
@@ -267,7 +275,7 @@ export class Doc2Vec {
                 sourceLogger.error(`Failed to process ${sourceConfig.type} source for ${sourceConfig.product_name}:`, error);
             }
 
-            runStats.push({
+            const sourceStat: SourceRunStats = {
                 product_name: sourceConfig.product_name,
                 type: sourceConfig.type,
                 version: sourceConfig.version,
@@ -275,6 +283,12 @@ export class Doc2Vec {
                 ok,
                 ...(errorMessage && { error: errorMessage }),
                 counters: this.counters
+            };
+            runStats.push(sourceStat);
+            this.logger.event('source-complete', {
+                index: sourceIndex,
+                total: sources.length,
+                source: sourceStat,
             });
         }
 
