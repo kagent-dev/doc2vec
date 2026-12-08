@@ -2686,6 +2686,29 @@ describe('ContentProcessor', () => {
             expect(res.content).not.toContain('cdn-cgi/l/email-protection');
         });
 
+        it('does not fall back to Puppeteer for valid short static section pages with script tags', async () => {
+            const shortStaticSectionHtml = `<!DOCTYPE html><html><head><title>Resiliency</title></head><body>
+                <nav><a href="/docs/resiliency/retries/">Retries</a></nav>
+                <article>
+                    <h1>Resiliency</h1>
+                    <p>Configure timeouts, retries, and circuit breaking for your gateways.</p>
+                </article>
+                <script src="/analytics.js"></script>
+            </body></html>`;
+
+            vi.spyOn(axios, 'get').mockResolvedValueOnce({
+                status: 200,
+                headers: { 'content-type': 'text/html' },
+                data: shortStaticSectionHtml,
+                request: { res: { responseUrl: 'https://example.com/docs/resiliency/' } },
+            } as any);
+
+            const res = await (processor as any).processPageHttp('https://example.com/docs/resiliency/', autoConfig);
+            expect(res.needsBrowser).toBe(false);
+            expect(res.content).toContain('# Resiliency');
+            expect(res.content).toContain('Configure timeouts, retries');
+        });
+
         it('falls back to Puppeteer in auto mode for SPA shells', async () => {
             const spaHtml = `<!DOCTYPE html><html><head><title>App</title></head><body>
                 <div id="root"></div>

@@ -1608,7 +1608,7 @@ export class ContentProcessor {
                 };
             }
 
-            if (hasScript && (markdown.trim().length < 200 || (links.length === 0 && spaShell))) {
+            if (hasScript && (spaShell || (markdown.trim().length < 40 && links.length === 0))) {
                 return {
                     content: markdown,
                     links,
@@ -1617,7 +1617,7 @@ export class ContentProcessor {
                     needsBrowser: true,
                     fallbackReason: spaShell
                         ? 'SPA shell detected in raw HTML'
-                        : `extracted markdown too short (${markdown.trim().length} chars) on scripted page`,
+                        : `extracted markdown too short (${markdown.trim().length} chars) with no links on scripted page`,
                 };
             }
 

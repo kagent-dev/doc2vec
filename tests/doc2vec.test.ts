@@ -2609,6 +2609,34 @@ sources:
             );
         });
 
+        it('batches embeddings and Qdrant upserts for multi-chunk GitHub issues', async () => {
+            const instance = makeInstance();
+            mockGitHubApi([oldButRecentlyClosedIssue]);
+            instance.contentProcessor.chunkMarkdown.mockResolvedValueOnce([
+                { content: 'issue part 1', metadata: { chunk_id: 'c1', product_name: repo, version: 'latest', heading_hierarchy: [], section: '', chunk_index: 0, total_chunks: 2, url: issueUrl(42) } },
+                { content: 'issue part 2', metadata: { chunk_id: 'c2', product_name: repo, version: 'latest', heading_hierarchy: [], section: '', chunk_index: 1, total_chunks: 2, url: issueUrl(42) } },
+            ]);
+            instance.openai.embeddings.create.mockResolvedValueOnce({
+                data: [
+                    { index: 0, embedding: [0.1, 0.2] },
+                    { index: 1, embedding: [0.3, 0.4] },
+                ],
+            });
+            vi.mocked(DatabaseManager.storeChunksInQdrant).mockClear();
+
+            await instance.fetchAndProcessGitHubIssues(
+                repo,
+                { product_name: repo },
+                { type: 'qdrant', client: {}, collectionName: 'gh-test' },
+                instance.logger,
+            );
+
+            expect(instance.openai.embeddings.create).toHaveBeenCalledTimes(1);
+            expect(instance.openai.embeddings.create.mock.calls[0][0].input).toEqual(['issue part 1', 'issue part 2']);
+            expect(DatabaseManager.storeChunksInQdrant).toHaveBeenCalledTimes(1);
+            expect(vi.mocked(DatabaseManager.storeChunksInQdrant).mock.calls[0][1]).toHaveLength(2);
+        });
+
         // ─── Cursor pagination ───────────────────────────────────────────
         // GitHub caps page-number pagination on this endpoint and answers 422
         // past its offset limit, which aborted the whole source and left the
