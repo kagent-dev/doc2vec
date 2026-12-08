@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { ContentProcessor, describeError, openBrowser, remoteBrowserEndpoint } from '../content-processor';
+import { ContentProcessor, describeError, newBrowserPage, openBrowser, releaseBrowser, remoteBrowserEndpoint } from '../content-processor';
 import { Logger, LogLevel } from '../logger';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -1339,6 +1339,38 @@ describe('ContentProcessor', () => {
             expect(mockBrowser.close).toHaveBeenCalled();
         });
 
+        it('should disconnect from a persistent remote browser when the crawl ends', async () => {
+            const puppeteerModule = await import('puppeteer');
+            const mockContext = {
+                newPage: vi.fn().mockResolvedValue({ close: vi.fn().mockResolvedValue(undefined) }),
+                close: vi.fn().mockResolvedValue(undefined),
+            };
+            const mockBrowser = {
+                newPage: vi.fn(),
+                createBrowserContext: vi.fn().mockResolvedValue(mockContext),
+                close: vi.fn().mockResolvedValue(undefined),
+                disconnect: vi.fn().mockResolvedValue(undefined),
+                connected: true,
+            };
+            vi.spyOn(puppeteerModule.default, 'connect').mockResolvedValue(mockBrowser as any);
+            vi.spyOn(processor as any, 'processPage').mockResolvedValue({ content: '# Content', links: [], finalUrl: 'https://example.com' });
+
+            process.env.BROWSER_WS_ENDPOINT = 'ws://browser.example:3000';
+            process.env.BROWSER_WS_PERSISTENT = 'true';
+            try {
+                await processor.crawlWebsite('https://example.com', websiteConfig, vi.fn().mockResolvedValue(true), testLogger, new Set<string>());
+            } finally {
+                delete process.env.BROWSER_WS_ENDPOINT;
+                delete process.env.BROWSER_WS_PERSISTENT;
+            }
+
+            expect(mockContext.newPage).toHaveBeenCalled();
+            expect(mockBrowser.newPage).not.toHaveBeenCalled();
+            expect(mockContext.close).toHaveBeenCalledTimes(1);
+            expect(mockBrowser.disconnect).toHaveBeenCalledTimes(1);
+            expect(mockBrowser.close).not.toHaveBeenCalled();
+        });
+
         // A ws-library ErrorEvent, as puppeteer.connect() rejects with when the
         // WebSocket handshake fails (e.g. browserless restarting after an OOM kill).
         const wsErrorEvent = (message: string) => ({
@@ -2464,6 +2496,85 @@ describe('ContentProcessor', () => {
 
             const result = await processor.processPage('https://example.com/page', pageConfig);
             expect(result.content).toBeNull();
+        });
+    });
+
+    // ─── releaseBrowser ──────────────────────────────────────────────
+    describe('releaseBrowser', () => {
+        const mockContext = () => ({ newPage: vi.fn().mockResolvedValue({}), close: vi.fn().mockResolvedValue(undefined) });
+        const mockBrowser = (context = mockContext()) => ({
+            newPage: vi.fn().mockResolvedValue({}),
+            createBrowserContext: vi.fn().mockResolvedValue(context),
+            close: vi.fn().mockResolvedValue(undefined),
+            disconnect: vi.fn().mockResolvedValue(undefined),
+        });
+
+        afterEach(() => {
+            delete process.env.BROWSER_WS_ENDPOINT;
+            delete process.env.BROWSER_WS_PERSISTENT;
+            vi.restoreAllMocks();
+        });
+
+        it('closes a remote browser by default', async () => {
+            const puppeteerModule = await import('puppeteer');
+            const browser = mockBrowser();
+            vi.spyOn(puppeteerModule.default, 'connect').mockResolvedValue(browser as any);
+            process.env.BROWSER_WS_ENDPOINT = 'ws://browser.example:3000';
+
+            const opened = await openBrowser();
+            await newBrowserPage(opened);
+            await releaseBrowser(opened);
+
+            expect(browser.createBrowserContext).not.toHaveBeenCalled();
+            expect(browser.newPage).toHaveBeenCalledTimes(1);
+            expect(browser.close).toHaveBeenCalledTimes(1);
+            expect(browser.disconnect).not.toHaveBeenCalled();
+        });
+
+        it('works in its own context on a persistent remote browser and closes it on release', async () => {
+            const puppeteerModule = await import('puppeteer');
+            const context = mockContext();
+            const browser = mockBrowser(context);
+            vi.spyOn(puppeteerModule.default, 'connect').mockResolvedValue(browser as any);
+            process.env.BROWSER_WS_ENDPOINT = 'ws://browser.example:3000';
+            process.env.BROWSER_WS_PERSISTENT = 'true';
+
+            const opened = await openBrowser();
+            await newBrowserPage(opened);
+            await releaseBrowser(opened);
+
+            expect(context.newPage).toHaveBeenCalledTimes(1);
+            expect(browser.newPage).not.toHaveBeenCalled();
+            expect(context.close).toHaveBeenCalledTimes(1);
+            expect(browser.disconnect).toHaveBeenCalledTimes(1);
+            expect(browser.close).not.toHaveBeenCalled();
+        });
+
+        it('disconnects and names the host when the persistent browser refuses a new context', async () => {
+            const puppeteerModule = await import('puppeteer');
+            const browser = mockBrowser();
+            browser.createBrowserContext.mockRejectedValue(new Error('Not allowed'));
+            vi.spyOn(puppeteerModule.default, 'connect').mockResolvedValue(browser as any);
+            process.env.BROWSER_WS_ENDPOINT = 'ws://browser.example:3000?token=t';
+            process.env.BROWSER_WS_PERSISTENT = 'true';
+
+            await expect(openBrowser()).rejects.toThrow('cannot create a browser context on ws://browser.example:3000: Not allowed');
+            expect(browser.disconnect).toHaveBeenCalledTimes(1);
+        });
+
+        it('closes a local browser even when BROWSER_WS_PERSISTENT is set', async () => {
+            const puppeteerModule = await import('puppeteer');
+            const browser = mockBrowser();
+            vi.spyOn(puppeteerModule.default, 'launch').mockResolvedValue(browser as any);
+            vi.spyOn(puppeteerModule.default, 'executablePath').mockResolvedValue('/nonexistent/chrome' as any);
+            process.env.BROWSER_WS_PERSISTENT = 'true';
+
+            const opened = await openBrowser();
+            await releaseBrowser(opened);
+
+            expect(browser.createBrowserContext).not.toHaveBeenCalled();
+            expect(browser.close).toHaveBeenCalledTimes(1);
+            expect(browser.disconnect).not.toHaveBeenCalled();
         });
     });
 

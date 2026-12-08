@@ -2,7 +2,7 @@ import { Readability } from '@mozilla/readability';
 import axios from 'axios';
 import { load } from 'cheerio';
 import { JSDOM } from 'jsdom';
-import puppeteer, { Browser, Page } from 'puppeteer';
+import puppeteer, { Browser, BrowserContext, Page } from 'puppeteer';
 import sanitizeHtml from 'sanitize-html';
 import TurndownService from 'turndown';
 import * as fs from 'fs';
@@ -70,6 +70,42 @@ export function remoteBrowserEndpoint(): string | undefined {
 }
 
 /**
+ * Set to `true` when BROWSER_WS_ENDPOINT attaches to a long-lived Chrome
+ * process instead of a service that starts a browser per connection. doc2vec
+ * then works in its own browser context, closes that context and disconnects,
+ * leaving the process running.
+ */
+export const BROWSER_WS_PERSISTENT_ENV = 'BROWSER_WS_PERSISTENT';
+
+function remoteBrowserIsPersistent(): boolean {
+    return remoteBrowserEndpoint() !== undefined && process.env[BROWSER_WS_PERSISTENT_ENV]?.trim().toLowerCase() === 'true';
+}
+
+// The browser context openBrowser() created on a persistent remote browser.
+const persistentContexts = new WeakMap<Browser, BrowserContext>();
+
+/** Open a page in the browser's persistent context, if it has one. */
+export function newBrowserPage(browser: Browser): Promise<Page> {
+    return (persistentContexts.get(browser) ?? browser).newPage();
+}
+
+/**
+ * End this caller's use of a browser from openBrowser(). On a persistent
+ * remote browser, close its context and disconnect; otherwise close the
+ * browser.
+ */
+export async function releaseBrowser(browser: Browser): Promise<void> {
+    const context = persistentContexts.get(browser);
+    if (!context) {
+        await browser.close();
+        return;
+    }
+    persistentContexts.delete(browser);
+    try { await context.close(); } catch { /* already gone */ }
+    await browser.disconnect();
+}
+
+/**
  * Chromium flags for a browser THIS process launches. They are not sent to a
  * remote browser: launch flags belong to the process that starts the browser.
  */
@@ -94,15 +130,16 @@ export const OVERSIZED_PAGE_FACTOR = 4;
 
 /**
  * Open a browser: connect to the remote one named by BROWSER_WS_ENDPOINT, or
- * launch a local one. Callers close it with browser.close() in both cases —
- * a browserless-style service gives each connection its own browser, so
- * closing ends only this caller's session.
+ * launch a local one. Callers open pages with newBrowserPage() and end it
+ * with releaseBrowser(), which closes the browser unless BROWSER_WS_PERSISTENT
+ * is set.
  */
 export async function openBrowser(): Promise<Browser> {
     const endpoint = remoteBrowserEndpoint();
     if (endpoint) {
+        let browser: Browser;
         try {
-            return await puppeteer.connect({
+            browser = await puppeteer.connect({
                 browserWSEndpoint: endpoint,
                 protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
             });
@@ -113,6 +150,15 @@ export async function openBrowser(): Promise<Browser> {
             // URL: it carries the token).
             throw new Error(`cannot connect to remote browser at ${describeEndpoint(endpoint)}: ${describeError(error)}`);
         }
+        if (remoteBrowserIsPersistent()) {
+            try {
+                persistentContexts.set(browser, await browser.createBrowserContext());
+            } catch (error) {
+                try { await browser.disconnect(); } catch { /* already gone */ }
+                throw new Error(`cannot create a browser context on ${describeEndpoint(endpoint)}: ${describeError(error)}`);
+            }
+        }
+        return browser;
     }
     return puppeteer.launch({
         executablePath: await resolveBrowserExecutablePath(),
@@ -599,13 +645,13 @@ export class ContentProcessor {
                 let b: Browser | undefined;
                 try {
                     b = await openBrowser();
-                    const p = await b.newPage();
+                    const p = await newBrowserPage(b);
                     if (attempt > 1) logger.info(`Browser launched on attempt ${attempt}/${attempts}`);
                     return { browser: b, page: p };
                 } catch (error) {
                     // Don't leak a remote session whose first page failed to open
                     if (b) {
-                        try { await b.close(); } catch { /* already gone */ }
+                        try { await releaseBrowser(b); } catch { /* already gone */ }
                     }
                     const reason = describeError(error);
                     if (attempt >= attempts) {
@@ -636,7 +682,7 @@ export class ContentProcessor {
             if (planned) logger.info(`Restarting browser: ${reason}`);
             else logger.warn(`Restarting browser: ${reason}`);
             if (browser) {
-                try { await browser.close(); } catch { /* ignore close errors on a degraded browser */ }
+                try { await releaseBrowser(browser); } catch { /* ignore close errors on a degraded browser */ }
             }
             const launched = await launchBrowser();
             browser = launched.browser;
@@ -668,7 +714,7 @@ export class ContentProcessor {
                 } catch {
                     // Ignore errors closing a stale page
                 }
-                page = await browser.newPage();
+                page = await newBrowserPage(browser);
                 pageNeedsRecreation = false;
             }
             return page!;
@@ -1095,7 +1141,7 @@ export class ContentProcessor {
             // Close the shared browser instance when the crawl is done
             const browserToClose = browser as Browser | null;
             if (browserToClose && browserToClose.connected) {
-                await browserToClose.close();
+                await releaseBrowser(browserToClose);
                 logger.debug('Shared browser closed after crawl completed');
             }
         }
@@ -1282,7 +1328,7 @@ export class ContentProcessor {
             } else {
                 // Standalone mode: open a browser for this single page
                 browser = await openBrowser();
-                page = await browser.newPage();
+                page = await newBrowserPage(browser);
             }
 
             logger.debug(`Navigating to ${url}`);
@@ -1361,7 +1407,7 @@ export class ContentProcessor {
         } finally {
             // Only close the browser if we launched it ourselves (standalone mode)
             if (ownsTheBrowser && browser && browser.connected) {
-                 await browser.close();
+                 await releaseBrowser(browser);
                  logger.debug(`Browser closed for ${url}`);
             }
         }
