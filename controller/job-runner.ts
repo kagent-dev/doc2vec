@@ -4,7 +4,7 @@ import * as readline from 'readline';
 import { Logger } from '../logger';
 import { ControllerEvents } from './events';
 import { ControllerStore } from './store';
-import { ConfigRecord, ConflictError, LogRow, RequestedSource, RunRecord, RunTrigger } from './types';
+import { ConfigRecord, ConflictError, LogRow, RequestedSource, RunProgress, RunRecord, RunStatsPayload, RunTrigger } from './types';
 
 const MAX_LOG_MESSAGE_BYTES = 8192;
 const LOG_FLUSH_LINES = 100;
@@ -16,6 +16,7 @@ interface QueuedJob {
     runId: number;
     configId: number;
     configPath: string;
+    totalSources: number;
     sources?: RequestedSource[];   // manual source selection; undefined = all sources
 }
 
@@ -28,6 +29,10 @@ interface ActiveJob {
     flushTimer: ReturnType<typeof setTimeout> | null;
     warnCount: number;
     errorCount: number;
+    totalSources: number;
+    completedSources: any[];
+    currentSource: RunProgress['current'];
+    statsChain: Promise<void>;
     sources: any[] | null;
     cancelReason: 'user' | 'shutdown' | null;
     killTimer: ReturnType<typeof setTimeout> | null;
@@ -88,8 +93,9 @@ export class JobRunner {
         }
 
         const run = await this.store.createRun(config.id, config.content_hash, trigger, 'queued', undefined, sources);
+        const totalSources = sources && sources.length > 0 ? sources.length : config.source_summary.length;
         this.queuedConfigs.add(config.id);
-        this.queue.push({ runId: run.id, configId: config.id, configPath: config.path, sources });
+        this.queue.push({ runId: run.id, configId: config.id, configPath: config.path, totalSources, sources });
         this.events.emitRunUpdate(run);
         this.pump();
         return run;
@@ -142,6 +148,10 @@ export class JobRunner {
             flushTimer: null,
             warnCount: 0,
             errorCount: 0,
+            totalSources: job.totalSources,
+            completedSources: [],
+            currentSource: null,
+            statsChain: Promise.resolve(),
             sources: null,
             cancelReason: null,
             killTimer: null,
@@ -150,6 +160,9 @@ export class JobRunner {
 
         const run = await this.store.markRunStarted(job.runId, child.pid);
         this.events.emitRunUpdate(run);
+        if (activeJob.totalSources > 0) {
+            this.queueProgressUpdate(activeJob);
+        }
 
         readline.createInterface({ input: child.stdout! }).on('line', line => this.handleLine(activeJob, line, false));
         readline.createInterface({ input: child.stderr! }).on('line', line => this.handleLine(activeJob, line, true));
@@ -179,6 +192,28 @@ export class JobRunner {
                 module = obj.module ?? null;
                 if (obj.event === 'run-summary') {
                     aj.sources = Array.isArray(obj.sources) ? obj.sources : null;
+                    return;
+                } else if (obj.event === 'source-start') {
+                    if (typeof obj.total === 'number' && obj.total > 0) {
+                        aj.totalSources = obj.total;
+                    }
+                    aj.currentSource = {
+                        product_name: String(obj.product_name ?? ''),
+                        type: String(obj.type ?? ''),
+                        ...(obj.version !== undefined && { version: String(obj.version) }),
+                        started_at: ts,
+                    };
+                    this.queueProgressUpdate(aj);
+                    return;
+                } else if (obj.event === 'source-complete') {
+                    if (typeof obj.total === 'number' && obj.total > 0) {
+                        aj.totalSources = obj.total;
+                    }
+                    if (obj.source && typeof obj.source === 'object') {
+                        aj.completedSources.push(obj.source);
+                    }
+                    aj.currentSource = null;
+                    this.queueProgressUpdate(aj);
                     return;
                 } else if (obj.event === 'progress') {
                     message = `${obj.title}: ${obj.current}/${obj.total}${obj.message ? ` — ${obj.message}` : ''}`;
@@ -232,9 +267,34 @@ export class JobRunner {
         }
     }
 
+    private queueProgressUpdate(aj: ActiveJob): void {
+        if (typeof (this.store as any).updateRunStats !== 'function') return;
+        const stats: RunStatsPayload = {
+            ...(aj.completedSources.length > 0 && { sources: aj.completedSources.slice() }),
+            progress: {
+                completed: aj.completedSources.length,
+                total: Math.max(aj.totalSources, aj.completedSources.length),
+                current: aj.currentSource ? { ...aj.currentSource } : null,
+            },
+            warn_count: aj.warnCount,
+            error_count: aj.errorCount,
+        };
+        aj.statsChain = aj.statsChain.then(async () => {
+            try {
+                const updated = await this.store.updateRunStats(aj.runId, stats);
+                if (updated) this.events.emitRunUpdate(updated);
+            } catch (err) {
+                this.logger.warn(`Failed to persist live progress for run ${aj.runId}:`, err);
+            }
+        });
+    }
+
     private async finish(aj: ActiveJob, code: number | null, signal: NodeJS.Signals | null): Promise<void> {
         if (aj.killTimer) clearTimeout(aj.killTimer);
         await this.flush(aj);
+        await aj.statsChain;
+
+        const finalSources = aj.sources ?? (aj.completedSources.length > 0 ? aj.completedSources : null);
 
         let status: RunRecord['status'];
         let error: string | null = null;
@@ -248,7 +308,7 @@ export class JobRunner {
         } else {
             status = 'failed';
             error = signal ? `terminated by signal ${signal}` : `exited with code ${code}`;
-            const failedSources = aj.sources?.filter(s => !s.ok) ?? [];
+            const failedSources = finalSources?.filter(s => !s.ok) ?? [];
             if (failedSources.length > 0) {
                 error = `${failedSources.length} source(s) failed: ${failedSources.map(s => s.product_name).join(', ')}`;
             }
@@ -259,7 +319,7 @@ export class JobRunner {
             exitCode: code,
             error,
             stats: {
-                ...(aj.sources && { sources: aj.sources }),
+                ...(finalSources && { sources: finalSources }),
                 warn_count: aj.warnCount,
                 error_count: aj.errorCount,
             },

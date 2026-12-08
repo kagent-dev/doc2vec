@@ -153,6 +153,15 @@ export class ControllerStore {
         return rows[0];
     }
 
+    /** Persist incremental stats (source progress, completed sources) while a run is still active. */
+    async updateRunStats(runId: number, stats: RunStatsPayload): Promise<RunRecord | null> {
+        const { rows } = await this.pool.query(
+            `UPDATE d2v_runs SET stats = $2 WHERE id = $1 AND status = 'running' RETURNING *`,
+            [runId, JSON.stringify(stats)]
+        );
+        return rows[0] ?? null;
+    }
+
     async finishRun(runId: number, outcome: { status: RunStatus; exitCode?: number | null; error?: string | null; stats?: RunStatsPayload }): Promise<RunRecord> {
         const { rows } = await this.pool.query(
             `UPDATE d2v_runs

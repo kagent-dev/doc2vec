@@ -36,6 +36,17 @@ export interface SourceRunStats {
   counters?: SourceRunCounters;
 }
 
+export interface RunProgress {
+  completed: number;
+  total: number;
+  current?: {
+    product_name: string;
+    type: string;
+    version?: string;
+    started_at: string;
+  } | null;
+}
+
 export interface RunRecord {
   id: number;
   config_id: number;
@@ -49,6 +60,7 @@ export interface RunRecord {
   requested_sources: RequestedSource[] | null;
   stats: {
     sources?: SourceRunStats[];
+    progress?: RunProgress;
     warn_count?: number;
     error_count?: number;
   };
