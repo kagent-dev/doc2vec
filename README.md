@@ -553,7 +553,7 @@ Notes:
 
 - A crawl holds a browser for as long as it runs, so disable or raise the browser service's session timeout (browserless: `TIMEOUT=0`).
 - By default, each connection gets its own browser session; doc2vec closes it when the crawl finishes and every 50 pages.
-- If `BROWSER_WS_ENDPOINT` attaches to a long-lived Chrome process, set `BROWSER_WS_PERSISTENT=true`. doc2vec then closes only the pages it opened and disconnects, so the process keeps running. The restart every 50 pages then frees only the memory of those pages.
+- If `BROWSER_WS_ENDPOINT` attaches to a long-lived Chrome process, set `BROWSER_WS_PERSISTENT=true`. doc2vec then works in its own browser context and, when it finishes and every 50 pages, closes that context and disconnects, so the process keeps running. Closing the context discards doc2vec's pages, cookies and cache; memory held by the Chrome process itself is freed only when the process restarts.
 - Launch flags such as `--no-sandbox` belong to the process that starts the browser and are not sent to a remote one.
 - If the browser service is unreachable (e.g. its pod was OOMKilled and is restarting), doc2vec retries the connection after 5s, 15s, 30s and 60s before failing the source, and reports the actual connection error (`Unexpected server response: 429`, `ECONNREFUSED`, …).
 - Size the browser service's memory for the largest pages you crawl. doc2vec skips pages over 4× `max_size` before rendering, but pages just under that can still be heavy. A memory-backed `/dev/shm` (`emptyDir: { medium: Memory }`) counts against the same limit.
