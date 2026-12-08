@@ -1270,6 +1270,7 @@ describe('ContentProcessor', () => {
             version: '1.0',
             max_size: 100000,
             url: 'https://example.com',
+            render_mode: 'browser',
             database_config: { type: 'sqlite', params: {} }
         };
 
@@ -2094,9 +2095,9 @@ describe('ContentProcessor', () => {
             expect(lastmodStore.set).toHaveBeenCalledWith('https://example.com', '2026-02-02');
         });
 
-        it('should skip ETag HEAD request when URL has lastmod from sitemap', async () => {
-            // URL has lastmod but it differs → will be processed.
-            // The key assertion: no HEAD request should be made (lastmod takes priority).
+        it('should skip ETag HEAD request when URL has lastmod from sitemap and no prior ETag is stored', async () => {
+            // URL has lastmod and it differs, but we have never stored an ETag for it →
+            // no wasted HEAD request; go straight to processing.
             const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>
                 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
                     <url><loc>https://example.com</loc><lastmod>2026-02-10</lastmod></url>
@@ -2109,7 +2110,7 @@ describe('ContentProcessor', () => {
             });
 
             const etagStore = {
-                get: vi.fn().mockResolvedValue('"some-etag"'),
+                get: vi.fn().mockResolvedValue(undefined),
                 set: vi.fn().mockResolvedValue(undefined),
             };
             const lastmodStore = {
@@ -2126,9 +2127,46 @@ describe('ContentProcessor', () => {
 
             await processor.crawlWebsite('https://example.com', configWithSitemap, processContent, testLogger, visited, { etagStore, lastmodStore });
 
-            // Page should be processed but HEAD should NOT be called
             expect(processContent).toHaveBeenCalledTimes(1);
             expect(headSpy).not.toHaveBeenCalled();
+        });
+
+        it('should fall back to ETag check when sitemap lastmod changed and a prior ETag is stored, skipping and refreshing lastmod when ETag matches', async () => {
+            // Simulates Hugo/CI site rebuilds that bump lastmod on every page even when content & ETag are unchanged.
+            const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>
+                <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+                    <url><loc>https://example.com</loc><lastmod>2026-02-10</lastmod></url>
+                </urlset>`;
+
+            vi.spyOn(axios, 'get').mockResolvedValueOnce({ data: sitemapXml } as any);
+            const headSpy = vi.spyOn(axios, 'head').mockResolvedValue({ headers: { etag: '"same-etag"' } } as any);
+            const processPageSpy = vi.spyOn(processor as any, 'processPage').mockResolvedValue({
+                content: '# Content', links: [], finalUrl: 'https://example.com',
+            });
+
+            const etagStore = {
+                get: vi.fn().mockResolvedValue('"same-etag"'),
+                set: vi.fn().mockResolvedValue(undefined),
+            };
+            const lastmodStore = {
+                get: vi.fn().mockResolvedValue('2026-02-02'), // changed!
+                set: vi.fn().mockResolvedValue(undefined),
+            };
+
+            const visited = new Set<string>();
+            const processContent = vi.fn().mockResolvedValue(true);
+            const configWithSitemap: WebsiteSourceConfig = {
+                ...websiteConfig,
+                sitemap_url: 'https://example.com/sitemap.xml',
+            };
+
+            await processor.crawlWebsite('https://example.com', configWithSitemap, processContent, testLogger, visited, { etagStore, lastmodStore });
+
+            expect(headSpy).toHaveBeenCalledTimes(1);
+            expect(processPageSpy).not.toHaveBeenCalled();
+            expect(processContent).not.toHaveBeenCalled();
+            // Refreshes stored lastmod so the next run skips at layer 1 with zero HTTP requests
+            expect(lastmodStore.set).toHaveBeenCalledWith('https://example.com', '2026-02-10');
         });
 
         it('should fall back to ETag for URLs not in sitemap', async () => {
@@ -2429,6 +2467,201 @@ describe('ContentProcessor', () => {
         });
     });
 
+    // ─── HTTP-first render_mode (auto / http) ────────────────────────
+    describe('HTTP-first render_mode', () => {
+        afterEach(() => {
+            delete process.env.DOC2VEC_RENDER_MODE;
+            vi.restoreAllMocks();
+        });
+
+        const autoConfig: WebsiteSourceConfig = {
+            type: 'website',
+            product_name: 'TestProduct',
+            version: '1.0',
+            max_size: 100000,
+            url: 'https://example.com',
+            database_config: { type: 'sqlite', params: {} },
+        };
+
+        const staticPageHtml = `
+            <!DOCTYPE html>
+            <html><head><title>Getting Started</title></head><body>
+            <article>
+                <h1>Getting Started Guide</h1>
+                <p>This comprehensive documentation guide explains how to deploy, configure, and monitor the service in production Kubernetes clusters.</p>
+                <p>It covers authentication, routing policies, traffic splitting, observability metrics, and troubleshooting steps in detail.</p>
+                <a href="/docs/next">Next Page</a>
+            </article>
+            </body></html>
+        `;
+
+        it('fetches static HTML via HTTP in default auto mode without launching Puppeteer', async () => {
+            const puppeteerModule = await import('puppeteer');
+            const launchSpy = vi.spyOn(puppeteerModule.default, 'launch');
+            vi.spyOn(processor as any, 'probeOversizedPage').mockResolvedValue(null);
+            vi.spyOn(axios, 'get').mockResolvedValueOnce({
+                status: 200,
+                headers: { 'content-type': 'text/html; charset=utf-8', etag: '"v1"' },
+                data: staticPageHtml,
+                request: { res: { responseUrl: 'https://example.com' } },
+            } as any).mockResolvedValueOnce({
+                status: 200,
+                headers: { 'content-type': 'text/html; charset=utf-8' },
+                data: staticPageHtml.replace('Getting Started Guide', 'Next Page Guide').replace('/docs/next', '/'),
+                request: { res: { responseUrl: 'https://example.com/docs/next' } },
+            } as any);
+
+            const contents: Record<string, string> = {};
+            const processContent = vi.fn().mockImplementation(async (u: string, md: string) => {
+                contents[u] = md;
+                return true;
+            });
+
+            await processor.crawlWebsite('https://example.com', autoConfig, processContent, testLogger, new Set<string>());
+
+            expect(launchSpy).not.toHaveBeenCalled();
+            expect(processContent).toHaveBeenCalledTimes(2);
+            expect(contents['https://example.com']).toContain('# Getting Started Guide');
+            expect(contents['https://example.com/docs/next']).toContain('# Next Page Guide');
+        });
+
+        it('follows <meta http-equiv="refresh"> redirects over HTTP', async () => {
+            const redirectHtml = `<!DOCTYPE html><html><head>
+                <meta http-equiv="refresh" content="0; url=/docs/target/">
+            </head></html>`;
+
+            vi.spyOn(axios, 'get')
+                .mockResolvedValueOnce({
+                    status: 200,
+                    headers: { 'content-type': 'text/html' },
+                    data: redirectHtml,
+                    request: { res: { responseUrl: 'https://example.com/' } },
+                } as any)
+                .mockResolvedValueOnce({
+                    status: 200,
+                    headers: { 'content-type': 'text/html' },
+                    data: staticPageHtml,
+                    request: { res: { responseUrl: 'https://example.com/docs/target/' } },
+                } as any);
+
+            const res = await (processor as any).processPageHttp('https://example.com/', autoConfig);
+            expect(res.needsBrowser).toBe(false);
+            expect(res.finalUrl).toBe('https://example.com/docs/target/');
+            expect(res.content).toContain('# Getting Started Guide');
+        });
+
+        it('decodes Cloudflare data-cfemail addresses without a browser', async () => {
+            // XOR encode "sec@example.com" with key 0x42
+            const key = 0x42;
+            const plain = 'sec@example.com';
+            const encoded = key.toString(16).padStart(2, '0') +
+                Array.from(plain).map(ch => (ch.charCodeAt(0) ^ key).toString(16).padStart(2, '0')).join('');
+            const cfHtml = `<html><body><article>
+                <h1>Security Policy</h1>
+                <p>Report security vulnerabilities privately to <a href="/cdn-cgi/l/email-protection" data-cfemail="${encoded}">[email protected]</a> and include reproduction steps for our security response team.</p>
+                <p>We will acknowledge every report within 48 hours and coordinate disclosure once a patch is released.</p>
+            </article></body></html>`;
+
+            vi.spyOn(axios, 'get').mockResolvedValueOnce({
+                status: 200,
+                headers: { 'content-type': 'text/html' },
+                data: cfHtml,
+                request: { res: { responseUrl: 'https://example.com/security' } },
+            } as any);
+
+            const res = await (processor as any).processPageHttp('https://example.com/security', autoConfig);
+            expect(res.needsBrowser).toBe(false);
+            expect(res.content).toContain('sec@example.com');
+            expect(res.content).not.toContain('cdn-cgi/l/email-protection');
+        });
+
+        it('falls back to Puppeteer in auto mode for SPA shells', async () => {
+            const spaHtml = `<!DOCTYPE html><html><head><title>App</title></head><body>
+                <div id="root"></div>
+                <script src="/bundle.js"></script>
+            </body></html>`;
+
+            const puppeteerModule = await import('puppeteer');
+            const mockPage = { goto: vi.fn().mockResolvedValue(null), close: vi.fn() };
+            const mockBrowser = {
+                newPage: vi.fn().mockResolvedValue(mockPage),
+                close: vi.fn().mockResolvedValue(undefined),
+                connected: true,
+            };
+            const launchSpy = vi.spyOn(puppeteerModule.default, 'launch').mockResolvedValue(mockBrowser as any);
+            vi.spyOn(puppeteerModule.default, 'executablePath').mockResolvedValue('/nonexistent/chrome' as any);
+            vi.spyOn(processor as any, 'probeOversizedPage').mockResolvedValue(null);
+            vi.spyOn(axios, 'get').mockResolvedValueOnce({
+                status: 200,
+                headers: { 'content-type': 'text/html' },
+                data: spaHtml,
+                request: { res: { responseUrl: 'https://example.com' } },
+            } as any);
+            const processPageSpy = vi.spyOn(processor as any, 'processPage').mockResolvedValueOnce({
+                content: '# Rendered by SPA', links: [], finalUrl: 'https://example.com',
+            });
+
+            const processContent = vi.fn().mockResolvedValue(true);
+            await processor.crawlWebsite('https://example.com', autoConfig, processContent, testLogger, new Set<string>());
+
+            expect(launchSpy).toHaveBeenCalledTimes(1);
+            expect(processPageSpy).toHaveBeenCalledTimes(1);
+            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Rendered by SPA');
+        });
+
+        it('falls back to Puppeteer in auto mode on HTTP 403/503 challenge responses', async () => {
+            const puppeteerModule = await import('puppeteer');
+            const mockPage = { goto: vi.fn().mockResolvedValue(null), close: vi.fn() };
+            const mockBrowser = {
+                newPage: vi.fn().mockResolvedValue(mockPage),
+                close: vi.fn().mockResolvedValue(undefined),
+                connected: true,
+            };
+            const launchSpy = vi.spyOn(puppeteerModule.default, 'launch').mockResolvedValue(mockBrowser as any);
+            vi.spyOn(puppeteerModule.default, 'executablePath').mockResolvedValue('/nonexistent/chrome' as any);
+            vi.spyOn(processor as any, 'probeOversizedPage').mockResolvedValue(null);
+            vi.spyOn(axios, 'get').mockResolvedValueOnce({
+                status: 403,
+                headers: { 'content-type': 'text/html' },
+                data: '<html><body>Just a moment...</body></html>',
+                request: { res: { responseUrl: 'https://example.com' } },
+            } as any);
+            const processPageSpy = vi.spyOn(processor as any, 'processPage').mockResolvedValueOnce({
+                content: '# Passed Challenge', links: [], finalUrl: 'https://example.com',
+            });
+
+            const processContent = vi.fn().mockResolvedValue(true);
+            await processor.crawlWebsite('https://example.com', autoConfig, processContent, testLogger, new Set<string>());
+
+            expect(launchSpy).toHaveBeenCalledTimes(1);
+            expect(processPageSpy).toHaveBeenCalledTimes(1);
+            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Passed Challenge');
+        });
+
+        it('never launches Puppeteer in http-only mode and reports 404 without browser fallback', async () => {
+            const puppeteerModule = await import('puppeteer');
+            const launchSpy = vi.spyOn(puppeteerModule.default, 'launch');
+            vi.spyOn(processor as any, 'probeOversizedPage').mockResolvedValue(null);
+            vi.spyOn(axios, 'get').mockResolvedValueOnce({
+                status: 404,
+                headers: { 'content-type': 'text/html' },
+                data: 'Not Found',
+                request: { res: { responseUrl: 'https://example.com/missing' } },
+            } as any);
+
+            const result = await processor.crawlWebsite(
+                'https://example.com/missing',
+                { ...autoConfig, render_mode: 'http' },
+                vi.fn().mockResolvedValue(true),
+                testLogger,
+                new Set<string>()
+            );
+
+            expect(launchSpy).not.toHaveBeenCalled();
+            expect(result.notFoundUrls.has('https://example.com/missing')).toBe(true);
+        });
+    });
+
     // ─── openBrowser ─────────────────────────────────────────────────
     describe('openBrowser', () => {
         afterEach(() => {
@@ -2576,6 +2809,7 @@ describe('ContentProcessor', () => {
                 version: '1.0',
                 max_size: MAX_SIZE,
                 url: `${base}/`,
+                render_mode: 'browser',
                 database_config: { type: 'sqlite', params: {} },
             };
             await fresh.crawlWebsite(`${base}/big/`, config, processContent, testLogger, new Set<string>());
