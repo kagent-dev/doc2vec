@@ -198,6 +198,7 @@ Configuration is managed through two files:
         For websites (`type: 'website'`):
         *   `url`: The starting URL for crawling the documentation site.
         *   `sitemap_url`: (Optional) URL to the site's XML sitemap for discovering additional pages not linked in navigation.
+        *   `render_mode`: (Optional) `'auto'` (default), `'http'`, or `'browser'`. In `'auto'` mode, doc2vec fetches raw HTML over plain HTTP first (following `<meta http-equiv="refresh">` redirects and decoding Cloudflare emails) and only falls back to headless Chromium for pages that require client-side JS rendering or return `403`/`503`. Set `'browser'` to always use Chromium, or `'http'` to never launch a browser. Can also be set globally via the `DOC2VEC_RENDER_MODE` environment variable.
         *   `markdown_store`: (Optional) Set to `true` to store generated markdown in the Postgres markdown store (requires top-level `markdown_store` config). Defaults to `false`.
         
         For GitHub repositories (`type: 'github'`):

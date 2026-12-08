@@ -969,9 +969,11 @@ describe('E2E: Website Multi-Sync Change Detection', () => {
         // page1 and page3 chunks should be completely unchanged
         expect(getChunksForUrl(db, `${baseUrl}/page1`)).toEqual(page1ChunksBefore);
         expect(getChunksForUrl(db, `${baseUrl}/page3`)).toEqual(page3ChunksBefore);
-        // No ETag HEAD requests for pages in sitemap (they all have lastmod)
-        expect(headRequestCount).toBe(0);
-        // ...but each page that is rendered gets one size probe, and only those:
+        // page2 has a changed lastmod AND a previously stored ETag, so doc2vec
+        // sends 1 ETag HEAD request (for page2 only) to verify whether the page
+        // actually changed; page1, page3, and home are skipped on lastmod with 0 HEADs.
+        expect(headRequestCount).toBe(1);
+        // ...and each page that is rendered gets one size probe, and only those:
         // page1 and page3 are skipped on lastmod before it.
         expect(sizeProbeCount).toBe(run3.processedUrls.size);
         expect(sizeProbeCount).toBeGreaterThan(0);

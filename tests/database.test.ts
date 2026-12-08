@@ -1878,4 +1878,92 @@ describe('Qdrant aliases', () => {
             }
         });
     });
+
+    describe('Qdrant payload indexes, batch upserts, and scroll pagination', () => {
+        it('creates only missing payload indexes on a Qdrant collection', async () => {
+            const client = {
+                getCollection: vi.fn().mockResolvedValue({
+                    payload_schema: { url: { data_type: 'keyword' }, is_metadata: { data_type: 'bool' } },
+                }),
+                createPayloadIndex: vi.fn().mockResolvedValue({}),
+            };
+
+            const created = await DatabaseManager.ensurePayloadIndexesQdrant(client as any, 'docs', testLogger);
+            expect(created).toBe(4); // product_name, version, repo, branch
+            const fields = client.createPayloadIndex.mock.calls.map(c => c[1].field_name);
+            expect(fields).toEqual(['product_name', 'version', 'repo', 'branch']);
+        });
+
+        it('is best-effort when createPayloadIndex fails', async () => {
+            const client = {
+                getCollection: vi.fn().mockRejectedValue(new Error('Qdrant busy')),
+                createPayloadIndex: vi.fn(),
+            };
+            const created = await DatabaseManager.ensurePayloadIndexesQdrant(client as any, 'docs', testLogger);
+            expect(created).toBe(0);
+        });
+
+        it('slices storeChunksInQdrant upserts by QDRANT_UPSERT_BATCH_SIZE', async () => {
+            const client = { upsert: vi.fn().mockResolvedValue({}) };
+            const qdrantDb: QdrantDB = { client, collectionName: 'docs', type: 'qdrant' };
+            const items = Array.from({ length: 125 }, (_, i) => ({
+                chunk: {
+                    content: `chunk ${i}`,
+                    metadata: {
+                        product_name: 'p', version: '1', heading_hierarchy: [], section: '',
+                        chunk_id: `chunk-${i}`, url: 'https://example.com/a', chunk_index: i, total_chunks: 125,
+                    },
+                },
+                embedding: [0.1, 0.2, 0.3, 0.4],
+                hash: `h-${i}`,
+            }));
+
+            await DatabaseManager.storeChunksInQdrant(qdrantDb, items);
+            expect(client.upsert).toHaveBeenCalledTimes(2);
+            expect(client.upsert.mock.calls[0][1].points).toHaveLength(100);
+            expect(client.upsert.mock.calls[1][1].points).toHaveLength(25);
+        });
+
+        it('paginates getStoredUrlsByPrefixQdrant across multiple scroll pages', async () => {
+            const client = {
+                scroll: vi.fn()
+                    .mockResolvedValueOnce({
+                        points: [
+                            { payload: { url: 'https://example.com/docs/a' } },
+                            { payload: { url: 'https://example.com/other/x' } },
+                        ],
+                        next_page_offset: 'page-2',
+                    })
+                    .mockResolvedValueOnce({
+                        points: [
+                            { payload: { url: 'https://example.com/docs/b' } },
+                            { payload: { url: 'https://example.com/docs/a' } },
+                        ],
+                        next_page_offset: null,
+                    }),
+            };
+            const qdrantDb: QdrantDB = { client, collectionName: 'docs', type: 'qdrant' };
+            const urls = await DatabaseManager.getStoredUrlsByPrefixQdrant(qdrantDb, 'https://example.com/docs/');
+            expect(client.scroll).toHaveBeenCalledTimes(2);
+            expect(urls.sort()).toEqual(['https://example.com/docs/a', 'https://example.com/docs/b']);
+        });
+
+        it('paginates getChunkHashesByUrlQdrant across multiple scroll pages', async () => {
+            const client = {
+                scroll: vi.fn()
+                    .mockResolvedValueOnce({
+                        points: [{ payload: { hash: 'h2' } }],
+                        next_page_offset: 'p2',
+                    })
+                    .mockResolvedValueOnce({
+                        points: [{ payload: { hash: 'h1' } }],
+                        next_page_offset: null,
+                    }),
+            };
+            const qdrantDb: QdrantDB = { client, collectionName: 'docs', type: 'qdrant' };
+            const hashes = await DatabaseManager.getChunkHashesByUrlQdrant(qdrantDb, 'https://example.com/docs/a');
+            expect(client.scroll).toHaveBeenCalledTimes(2);
+            expect(hashes).toEqual(['h1', 'h2']);
+        });
+    });
 });

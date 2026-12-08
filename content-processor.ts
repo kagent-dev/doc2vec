@@ -593,8 +593,12 @@ export class ContentProcessor {
             logger.info(`Added ${queue.length - 1} URLs from sitemap to the crawl queue (${sitemapLastmod.size} with lastmod)`);
         }
 
-        logger.info(`Starting crawl from ${baseUrl} with ${queue.length} URLs in initial queue`);
+        const renderMode = this.resolveRenderMode(sourceConfig);
+        logger.info(`Starting crawl from ${baseUrl} with ${queue.length} URLs in initial queue (render_mode: ${renderMode})`);
         let processedCount = 0;
+        let httpProcessedCount = 0;
+        let browserProcessedCount = 0;
+        let browserFallbackCount = 0;
         let skippedCount = 0;
         let skippedSizeCount = 0;
         let etagSkippedCount = 0;
@@ -740,6 +744,7 @@ export class ContentProcessor {
                 //   - markdownStoreUrls is set and the URL is not in it (markdown store gap)
                 const urlLastmod = sitemapLastmod.get(url);
                 const urlInMarkdownStore = !markdownStoreUrls || markdownStoreUrls.has(url);
+                let lastmodChanged = false;
                 if (urlLastmod && lastmodStore) {
                     const storedLastmod = await lastmodStore.get(url);
                     if (storedLastmod && storedLastmod === urlLastmod) {
@@ -754,6 +759,7 @@ export class ContentProcessor {
                             continue;
                         }
                     } else if (storedLastmod) {
+                        lastmodChanged = true;
                         logger.debug(`Lastmod changed (stored: ${storedLastmod}, sitemap: ${urlLastmod}), processing: ${url}`);
                     } else {
                         logger.debug(`No stored lastmod for ${url}, processing`);
@@ -761,11 +767,17 @@ export class ContentProcessor {
                 }
 
                 // ETag-based skip: send a lightweight HEAD request and compare the ETag
-                // to the stored value. If unchanged, skip the entire page (no Puppeteer,
+                // to the stored value. If unchanged, skip the entire page (no fetch,
                 // no content extraction, no chunking, no embedding).
-                // Skip ETag check if the URL has a lastmod from the sitemap — we trust
-                // lastmod as the primary change-detection signal when available.
-                if (!urlLastmod && !Utils.isPdfUrl(url) && etagStore && serverSupportsEtags) {
+                // When the sitemap provides a lastmod that *changed* (common on static
+                // site generators like Hugo that stamp every page with the CI build time),
+                // still fall back to ETag if we previously stored one for this URL.
+                let shouldCheckEtag = !urlLastmod && !Utils.isPdfUrl(url) && !!etagStore && serverSupportsEtags;
+                if (!shouldCheckEtag && urlLastmod && lastmodChanged && !Utils.isPdfUrl(url) && etagStore && serverSupportsEtags) {
+                    const priorEtag = await etagStore.get(url);
+                    shouldCheckEtag = !!priorEtag;
+                }
+                if (shouldCheckEtag && etagStore) {
                     // Adaptive backoff: wait before HEAD if we've been rate-limited recently
                     if (headBackoffMs > 0) {
                         await new Promise(resolve => setTimeout(resolve, headBackoffMs));
@@ -791,6 +803,16 @@ export class ContentProcessor {
                             logger.debug(`No stored ETag for ${url}, processing`);
                         }
                         return 'process';
+                    };
+
+                    const refreshLastmodOnEtagSkip = async () => {
+                        if (urlLastmod && lastmodStore) {
+                            try {
+                                await lastmodStore.set(url, urlLastmod);
+                            } catch {
+                                // Non-critical
+                            }
+                        }
                     };
 
                     // Decay backoff on successful HEAD (non-429)
@@ -827,6 +849,7 @@ export class ContentProcessor {
                                 logger.info(`ETag unchanged but URL not in markdown store, forcing processing: ${url}`);
                             } else {
                                 logger.info(`ETag unchanged, skipping: ${url}`);
+                                await refreshLastmodOnEtagSkip();
                                 visitedUrls.add(url);
                                 etagSkippedCount++;
                                 continue;
@@ -861,6 +884,7 @@ export class ContentProcessor {
                                         logger.info(`ETag unchanged but URL not in markdown store, forcing processing: ${url}`);
                                     } else {
                                         logger.info(`ETag unchanged, skipping: ${url}`);
+                                        await refreshLastmodOnEtagSkip();
                                         visitedUrls.add(url);
                                         etagSkippedCount++;
                                         continue;
@@ -909,23 +933,44 @@ export class ContentProcessor {
                         ? null
                         : await this.probeOversizedPage(url, sourceConfig.max_size, logger);
 
-                    // For HTML pages, ensure the browser is running and pass the shared page
-                    // For PDFs, processPage handles them without Puppeteer
+                    // For HTML pages, try HTTP-first in 'auto' or 'http' mode and only
+                    // launch/use the browser when render_mode is 'browser' or HTTP-first
+                    // detects that the page requires JS rendering.
+                    // For PDFs, processPage handles them without Puppeteer.
                     let currentPage: Page | undefined;
+                    let usedHttp = false;
                     let result: { content: string | null, links: string[], finalUrl: string, etag?: string };
+                    const onHttpStatus = (reportedUrl: string, status: number) => {
+                        if (status === 404) {
+                            for (const source of sources) {
+                                addBrokenLink(source, reportedUrl);
+                            }
+                        }
+                    };
                     if (oversized) {
                         logger.warn(`Page is ${oversized.bytes} bytes, over ${OVERSIZED_PAGE_FACTOR}x max size (${sourceConfig.max_size}). Skipping without rendering: ${url}`);
                         const raw = await this.extractLinksWithoutBrowser(oversized.finalUrl, logger);
                         result = { content: null, links: raw.links, finalUrl: raw.finalUrl };
+                    } else if (!Utils.isPdfUrl(url) && renderMode !== 'browser') {
+                        const httpResult = await this.processPageHttp(url, sourceConfig, onHttpStatus);
+                        if (!httpResult.needsBrowser) {
+                            result = httpResult;
+                            usedHttp = true;
+                        } else if (renderMode === 'http') {
+                            if (httpResult.httpError) {
+                                throw httpResult.httpError;
+                            }
+                            result = httpResult;
+                            usedHttp = true;
+                        } else {
+                            browserFallbackCount++;
+                            logger.debug(`Falling back to browser for ${url}: ${httpResult.fallbackReason || 'JS rendering required'}`);
+                            currentPage = await ensureBrowser();
+                            result = await this.processPage(url, sourceConfig, onHttpStatus, currentPage);
+                        }
                     } else {
                         currentPage = Utils.isPdfUrl(url) ? undefined : await ensureBrowser();
-                        result = await this.processPage(url, sourceConfig, (reportedUrl, status) => {
-                            if (status === 404) {
-                                for (const source of sources) {
-                                    addBrokenLink(source, reportedUrl);
-                                }
-                            }
-                        }, currentPage);
+                        result = await this.processPage(url, sourceConfig, onHttpStatus, currentPage);
                     }
 
                     let contentProcessedSuccessfully = false;
@@ -935,6 +980,11 @@ export class ContentProcessor {
                             pdfProcessedCount++;
                         } else {
                             processedCount++;
+                            if (usedHttp) {
+                                httpProcessedCount++;
+                            } else {
+                                browserProcessedCount++;
+                            }
                         }
                     } else {
                         skippedSizeCount++;
@@ -1096,7 +1146,7 @@ export class ContentProcessor {
             }
         }
 
-        logger.info(`Crawl completed. HTML Pages: ${processedCount}, PDFs: ${pdfProcessedCount}, Skipped (Lastmod): ${lastmodSkippedCount}, Skipped (ETag): ${etagSkippedCount}, Skipped (Extension): ${skippedCount}, Skipped (Size): ${skippedSizeCount}, Errors: ${errorCount}`);
+        logger.info(`Crawl completed. HTML Pages: ${processedCount} (HTTP: ${httpProcessedCount}, Browser: ${browserProcessedCount}, Fallbacks: ${browserFallbackCount}), PDFs: ${pdfProcessedCount}, Skipped (Lastmod): ${lastmodSkippedCount}, Skipped (ETag): ${etagSkippedCount}, Skipped (Extension): ${skippedCount}, Skipped (Size): ${skippedSizeCount}, Errors: ${errorCount}`);
         
         if (hasNetworkErrors) {
             logger.warn('Network errors were encountered during crawling. Cleanup may be skipped to avoid removing valid chunks.');
@@ -1342,118 +1392,7 @@ export class ContentProcessor {
                 return { content: null, links, finalUrl, etag };
             }
 
-            logger.debug(`Got HTML content (${htmlContent.length} chars), creating DOM`);
-            const dom = new JSDOM(htmlContent);
-            const document = dom.window.document;
-
-            document.querySelectorAll('pre').forEach((pre: HTMLElement) => {
-                pre.classList.add('article-content');
-                pre.setAttribute('data-readable-content-score', '100');
-                this.markCodeParents(pre.parentElement);
-            });
-
-            // Pre-process tabbed content: inject tab labels into panels
-            // and make hidden panels visible so Readability doesn't discard them.
-            // Done in JSDOM (not in Puppeteer's page.evaluate) to avoid triggering
-            // reactive framework re-renders when modifying data-state attributes.
-            this.preprocessTabs(document, logger);
-
-            // Extract H1s BEFORE Readability - it often strips them as "chrome"
-            // We'll inject them back after Readability processing
-            const h1Elements = document.querySelectorAll('h1');
-            const extractedH1s: string[] = [];
-            logger.debug(`[Readability Debug] Found ${h1Elements.length} H1 elements before Readability`);
-            h1Elements.forEach((h1: Element, index: number) => {
-                const h1Text = h1.textContent?.trim() || '';
-                // Skip empty H1s or icon-only H1s (like "link" anchors)
-                if (h1Text && h1Text.length > 3 && !h1Text.match(/^(link|#|menu|close)$/i)) {
-                    extractedH1s.push(h1Text);
-                    logger.debug(`[Readability Debug] Extracted H1[${index}]: "${h1Text.substring(0, 50)}..."`);
-                }
-                h1.classList.add('original-h1');
-            });
-
-            logger.debug(`Applying Readability to extract main content`);
-            const reader = new Readability(document, {
-                charThreshold: 20,
-                classesToPreserve: ['article-content', 'original-h1'],
-            });
-            const article = reader.parse();
-
-            if (!article || article.content == null) {
-                logger.warn(`Failed to parse article content with Readability for ${url}`);
-                return { content: null, links, finalUrl, etag };
-            }
-            
-            // Debug: Log what Readability extracted
-            logger.debug(`[Readability Debug] article.title: "${article.title}"`);
-            logger.debug(`[Readability Debug] article.content length: ${article.content?.length}`);
-            logger.debug(`[Readability Debug] article.content starts with: "${article.content?.substring(0, 200)}..."`);
-            logger.debug(`[Readability Debug] Contains H1 tag: ${article.content?.includes('<h1')}`);
-            logger.debug(`[Readability Debug] Contains H2 tag: ${article.content?.includes('<h2')}`);
-            logger.debug(`[Readability Debug] Contains original-h1 class: ${article.content?.includes('original-h1')}`);
-
-            // Restore H1s: find elements with our marker class and convert back from H2
-            const articleDom = new JSDOM(article.content);
-            const articleDoc = articleDom.window.document;
-            const originalH1Elements = articleDoc.querySelectorAll('.original-h1');
-            logger.debug(`[Readability Debug] Found ${originalH1Elements.length} elements with .original-h1 class to restore`);
-            originalH1Elements.forEach((heading: Element, index: number) => {
-                logger.debug(`[Readability Debug] Restoring[${index}]: tagName=${heading.tagName}, text="${heading.textContent?.trim().substring(0, 50)}..."`);
-                // Create a new H1 element with the same content
-                const h1 = articleDoc.createElement('h1');
-                h1.innerHTML = heading.innerHTML;
-                // Copy other attributes except class
-                Array.from(heading.attributes).forEach(attr => {
-                    if (attr.name !== 'class') {
-                        h1.setAttribute(attr.name, attr.value);
-                    }
-                });
-                heading.replaceWith(h1);
-            });
-            const restoredContent = articleDoc.body.innerHTML;
-            logger.debug(`[Readability Debug] Restored content contains H1: ${restoredContent.includes('<h1')}`);
-
-            logger.debug(`Sanitizing HTML (${restoredContent.length} chars)`);
-            const cleanHtml = sanitizeHtml(restoredContent, {
-                 allowedTags: [
-                    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'a', 'ul', 'ol',
-                    'li', 'b', 'i', 'strong', 'em', 'code', 'pre',
-                    'div', 'span', 'table', 'thead', 'tbody', 'tr', 'th', 'td'
-                ],
-                allowedAttributes: {
-                    'a': ['href'],
-                    'pre': ['class', 'data-language'],
-                    'code': ['class', 'data-language'],
-                    'div': ['class'],
-                    'span': ['class']
-                }
-            });
-
-            logger.debug(`Converting HTML to Markdown`);
-            let markdown = this.turndownService.turndown(cleanHtml);
-            
-            // Inject extracted H1s back if they're not in the markdown
-            // Readability often strips them as "page chrome"
-            // Use article.title as fallback if no H1 was extracted
-            const pageTitle = extractedH1s.length > 0 ? extractedH1s[0] : (article.title?.trim() || '');
-            if (pageTitle) {
-                // Check if markdown already starts with this exact H1 (allowing for leading whitespace)
-                const normalizedTitle = pageTitle.replace(/\s+/g, ' ');
-                const markdownFirstLine = markdown.trimStart().split('\n')[0] || '';
-                const existingH1Match = markdownFirstLine.match(/^#\s+(.+)$/);
-                const existingH1Text = existingH1Match ? existingH1Match[1].replace(/\s+/g, ' ').trim() : '';
-                
-                // Only inject if markdown doesn't already start with this H1
-                if (!existingH1Match || existingH1Text !== normalizedTitle) {
-                    markdown = `# ${pageTitle}\n\n${markdown}`;
-                    logger.debug(`[Readability Debug] Injected page title as H1: "${pageTitle}"`);
-                } else {
-                    logger.debug(`[Readability Debug] H1 "${pageTitle}" already present in markdown`);
-                }
-            }
-            
-            logger.debug(`Markdown conversion complete (${markdown.length} chars)`);
+            const markdown = this.extractMarkdownFromHtml(htmlContent, url, logger);
             return { content: markdown, links, finalUrl, etag };
         } catch (error) {
             const status = this.getHttpStatus(error);
@@ -1472,6 +1411,348 @@ export class ContentProcessor {
                  logger.debug(`Browser closed for ${url}`);
             }
         }
+    }
+
+    private resolveRenderMode(sourceConfig: WebsiteSourceConfig): 'auto' | 'http' | 'browser' {
+        const candidate = sourceConfig.render_mode ?? process.env.DOC2VEC_RENDER_MODE;
+        if (candidate === 'auto' || candidate === 'http' || candidate === 'browser') {
+            return candidate;
+        }
+        return 'auto';
+    }
+
+    /**
+     * Decode Cloudflare email obfuscation (`data-cfemail`) in place so raw HTTP
+     * fetches produce the exact same email addresses as a JS-executing browser.
+     */
+    private decodeCloudflareEmails(document: Document): void {
+        const elements = document.querySelectorAll('[data-cfemail]');
+        elements.forEach((el) => {
+            const hex = el.getAttribute('data-cfemail');
+            if (!hex || hex.length < 4 || hex.length % 2 !== 0) return;
+            const key = parseInt(hex.slice(0, 2), 16);
+            if (Number.isNaN(key)) return;
+            let decoded = '';
+            for (let i = 2; i < hex.length; i += 2) {
+                const byte = parseInt(hex.slice(i, i + 2), 16);
+                if (Number.isNaN(byte)) return;
+                decoded += String.fromCharCode(byte ^ key);
+            }
+            el.textContent = decoded;
+            el.removeAttribute('data-cfemail');
+            if (el.tagName === 'A') {
+                el.setAttribute('href', `mailto:${decoded}`);
+            } else if (el.parentElement?.tagName === 'A') {
+                const href = el.parentElement.getAttribute('href') || '';
+                if (href.includes('/cdn-cgi/l/email-protection')) {
+                    el.parentElement.setAttribute('href', `mailto:${decoded}`);
+                }
+            }
+        });
+    }
+
+    /**
+     * Extract a redirect target from `<meta http-equiv="refresh" content="0; url=...">`
+     * (commonly emitted by Hugo alias pages).
+     */
+    private extractMetaRefreshUrl(document: Document, currentUrl: string): string | null {
+        const metas = document.querySelectorAll('meta[http-equiv]');
+        for (const meta of Array.from(metas)) {
+            if ((meta.getAttribute('http-equiv') || '').toLowerCase() !== 'refresh') continue;
+            const content = meta.getAttribute('content') || '';
+            const match = content.match(/url\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i);
+            const rawTarget = (match?.[1] || match?.[2] || match?.[3] || '').trim();
+            if (!rawTarget) continue;
+            try {
+                return new URL(rawTarget, currentUrl).toString();
+            } catch {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Fetch and extract an HTML page over plain HTTP without launching a browser.
+     * Follows both HTTP redirects and `<meta http-equiv="refresh">` redirects,
+     * decodes Cloudflare emails, and signals `needsBrowser: true` if the page
+     * appears to require client-side JavaScript rendering or blocks plain HTTP.
+     */
+    protected async processPageHttp(
+        url: string,
+        sourceConfig: SourceConfig,
+        onHttpStatus?: (url: string, status: number) => void
+    ): Promise<{ content: string | null; links: string[]; finalUrl: string; etag?: string; needsBrowser: boolean; fallbackReason?: string; httpError?: Error }> {
+        const logger = this.logger.child('page-processor');
+        logger.debug(`Fetching page over HTTP: ${url}`);
+
+        const MAX_META_REDIRECTS = 5;
+        let currentUrl = url;
+        const seenUrls = new Set<string>();
+
+        for (let hop = 0; hop <= MAX_META_REDIRECTS; hop++) {
+            seenUrls.add(currentUrl);
+            const response = await axios.get(currentUrl, {
+                timeout: 20000,
+                maxRedirects: 5,
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (compatible; doc2vec crawler)',
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                },
+                responseType: 'text',
+                transformResponse: [(data) => data],
+                validateStatus: () => true,
+            });
+
+            const status = response.status;
+            const finalUrl = response.request?.res?.responseUrl || currentUrl;
+            const etag = (response.headers?.['etag'] as string | undefined) || undefined;
+
+            if (status === 429) {
+                const error = new Error(`Failed to load page: HTTP ${status}`);
+                (error as any).status = status;
+                const retryAfterMs = this.parseRetryAfter(response.headers?.['retry-after'] as string | undefined);
+                if (retryAfterMs !== undefined) {
+                    (error as any).retryAfterMs = retryAfterMs;
+                    logger.info(`Rate limited (429). Retry-After: ${retryAfterMs}ms`);
+                } else {
+                    logger.info(`Rate limited (429). No Retry-After header present.`);
+                }
+                throw error;
+            }
+
+            if (status === 403 || status === 503) {
+                const error = new Error(`Failed to load page: HTTP ${status}`);
+                (error as any).status = status;
+                return {
+                    content: null,
+                    links: [],
+                    finalUrl,
+                    etag,
+                    needsBrowser: true,
+                    fallbackReason: `HTTP ${status}`,
+                    httpError: error,
+                };
+            }
+
+            if (status >= 400) {
+                const error = new Error(`Failed to load page: HTTP ${status}`);
+                (error as any).status = status;
+                if (onHttpStatus) {
+                    onHttpStatus(url, status);
+                }
+                throw error;
+            }
+
+            const contentType = String(response.headers?.['content-type'] || '').toLowerCase();
+            if (contentType && !contentType.includes('html') && !contentType.includes('xhtml')) {
+                return {
+                    content: null,
+                    links: [],
+                    finalUrl,
+                    etag,
+                    needsBrowser: true,
+                    fallbackReason: `non-HTML content-type (${contentType})`,
+                };
+            }
+
+            const rawHtml = typeof response.data === 'string' ? response.data : String(response.data ?? '');
+            const fullDom = new JSDOM(rawHtml, { url: finalUrl });
+            const fullDoc = fullDom.window.document;
+
+            const refreshTarget = this.extractMetaRefreshUrl(fullDoc, finalUrl);
+            if (refreshTarget && !seenUrls.has(refreshTarget) && hop < MAX_META_REDIRECTS) {
+                logger.debug(`Following meta refresh redirect from ${finalUrl} to ${refreshTarget}`);
+                currentUrl = refreshTarget;
+                continue;
+            }
+
+            const links: string[] = [];
+            fullDoc.querySelectorAll('a[href]').forEach((a) => {
+                const href = a.getAttribute('href');
+                if (href && !href.startsWith('#') && !href.startsWith('mailto:')) {
+                    links.push(href);
+                }
+            });
+            logger.debug(`Extracted ${links.length} links from HTTP DOM of ${url}`);
+
+            const mainContentElement =
+                fullDoc.querySelector('.docs-content') ||
+                fullDoc.querySelector('.doc-content') ||
+                fullDoc.querySelector('.markdown-body') ||
+                fullDoc.querySelector('article') ||
+                fullDoc.querySelector('div[role="main"].document') ||
+                fullDoc.querySelector('main') ||
+                fullDoc.body;
+            const htmlContent = mainContentElement?.innerHTML || '';
+
+            if (htmlContent.length > sourceConfig.max_size) {
+                logger.warn(`Raw HTML content (${htmlContent.length} chars) exceeds max size (${sourceConfig.max_size}). Skipping detailed processing for ${url}.`);
+                return { content: null, links, finalUrl, etag, needsBrowser: false };
+            }
+
+            const markdown = this.extractMarkdownFromHtml(htmlContent, finalUrl, logger);
+            const hasScript = /<script\b/i.test(rawHtml);
+            const spaShell =
+                /<(?:div|main)\b[^>]*\bid=["'](?:root|app|__next|__nuxt)["'][^>]*>\s*<\/(?:div|main)>/i.test(rawHtml) ||
+                /enable javascript/i.test(rawHtml);
+
+            if (markdown === null) {
+                return {
+                    content: null,
+                    links,
+                    finalUrl,
+                    etag,
+                    needsBrowser: hasScript || spaShell,
+                    fallbackReason: 'Readability extracted no content from raw HTML',
+                };
+            }
+
+            if (hasScript && (markdown.trim().length < 200 || (links.length === 0 && spaShell))) {
+                return {
+                    content: markdown,
+                    links,
+                    finalUrl,
+                    etag,
+                    needsBrowser: true,
+                    fallbackReason: spaShell
+                        ? 'SPA shell detected in raw HTML'
+                        : `extracted markdown too short (${markdown.trim().length} chars) on scripted page`,
+                };
+            }
+
+            return { content: markdown, links, finalUrl, etag, needsBrowser: false };
+        }
+
+        return {
+            content: null,
+            links: [],
+            finalUrl: currentUrl,
+            needsBrowser: true,
+            fallbackReason: 'exceeded meta refresh redirect limit',
+        };
+    }
+
+    /**
+     * Shared HTML-fragment → Markdown extraction pipeline used by both the
+     * Puppeteer renderer and the HTTP-first fetcher so their outputs stay identical.
+     */
+    private extractMarkdownFromHtml(htmlContent: string, url: string, logger: Logger): string | null {
+        logger.debug(`Got HTML content (${htmlContent.length} chars), creating DOM`);
+        const dom = new JSDOM(htmlContent);
+        const document = dom.window.document;
+
+        this.decodeCloudflareEmails(document);
+
+        document.querySelectorAll('pre').forEach((pre: HTMLElement) => {
+            pre.classList.add('article-content');
+            pre.setAttribute('data-readable-content-score', '100');
+            this.markCodeParents(pre.parentElement);
+        });
+
+        // Pre-process tabbed content: inject tab labels into panels
+        // and make hidden panels visible so Readability doesn't discard them.
+        // Done in JSDOM (not in Puppeteer's page.evaluate) to avoid triggering
+        // reactive framework re-renders when modifying data-state attributes.
+        this.preprocessTabs(document, logger);
+
+        // Extract H1s BEFORE Readability - it often strips them as "chrome"
+        // We'll inject them back after Readability processing
+        const h1Elements = document.querySelectorAll('h1');
+        const extractedH1s: string[] = [];
+        logger.debug(`[Readability Debug] Found ${h1Elements.length} H1 elements before Readability`);
+        h1Elements.forEach((h1: Element, index: number) => {
+            const h1Text = h1.textContent?.trim() || '';
+            // Skip empty H1s or icon-only H1s (like "link" anchors)
+            if (h1Text && h1Text.length > 3 && !h1Text.match(/^(link|#|menu|close)$/i)) {
+                extractedH1s.push(h1Text);
+                logger.debug(`[Readability Debug] Extracted H1[${index}]: "${h1Text.substring(0, 50)}..."`);
+            }
+            h1.classList.add('original-h1');
+        });
+
+        logger.debug(`Applying Readability to extract main content`);
+        const reader = new Readability(document, {
+            charThreshold: 20,
+            classesToPreserve: ['article-content', 'original-h1'],
+        });
+        const article = reader.parse();
+
+        if (!article || article.content == null) {
+            logger.warn(`Failed to parse article content with Readability for ${url}`);
+            return null;
+        }
+
+        // Debug: Log what Readability extracted
+        logger.debug(`[Readability Debug] article.title: "${article.title}"`);
+        logger.debug(`[Readability Debug] article.content length: ${article.content?.length}`);
+        logger.debug(`[Readability Debug] article.content starts with: "${article.content?.substring(0, 200)}..."`);
+        logger.debug(`[Readability Debug] Contains H1 tag: ${article.content?.includes('<h1')}`);
+        logger.debug(`[Readability Debug] Contains H2 tag: ${article.content?.includes('<h2')}`);
+        logger.debug(`[Readability Debug] Contains original-h1 class: ${article.content?.includes('original-h1')}`);
+
+        // Restore H1s: find elements with our marker class and convert back from H2
+        const articleDom = new JSDOM(article.content);
+        const articleDoc = articleDom.window.document;
+        const originalH1Elements = articleDoc.querySelectorAll('.original-h1');
+        logger.debug(`[Readability Debug] Found ${originalH1Elements.length} elements with .original-h1 class to restore`);
+        originalH1Elements.forEach((heading: Element, index: number) => {
+            logger.debug(`[Readability Debug] Restoring[${index}]: tagName=${heading.tagName}, text="${heading.textContent?.trim().substring(0, 50)}..."`);
+            // Create a new H1 element with the same content
+            const h1 = articleDoc.createElement('h1');
+            h1.innerHTML = heading.innerHTML;
+            // Copy other attributes except class
+            Array.from(heading.attributes).forEach(attr => {
+                if (attr.name !== 'class') {
+                    h1.setAttribute(attr.name, attr.value);
+                }
+            });
+            heading.replaceWith(h1);
+        });
+        const restoredContent = articleDoc.body.innerHTML;
+        logger.debug(`[Readability Debug] Restored content contains H1: ${restoredContent.includes('<h1')}`);
+
+        logger.debug(`Sanitizing HTML (${restoredContent.length} chars)`);
+        const cleanHtml = sanitizeHtml(restoredContent, {
+            allowedTags: [
+                'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'a', 'ul', 'ol',
+                'li', 'b', 'i', 'strong', 'em', 'code', 'pre',
+                'div', 'span', 'table', 'thead', 'tbody', 'tr', 'th', 'td'
+            ],
+            allowedAttributes: {
+                'a': ['href'],
+                'pre': ['class', 'data-language'],
+                'code': ['class', 'data-language'],
+                'div': ['class'],
+                'span': ['class']
+            }
+        });
+
+        logger.debug(`Converting HTML to Markdown`);
+        let markdown = this.turndownService.turndown(cleanHtml);
+
+        // Inject extracted H1s back if they're not in the markdown
+        // Readability often strips them as "page chrome"
+        // Use article.title as fallback if no H1 was extracted
+        const pageTitle = extractedH1s.length > 0 ? extractedH1s[0] : (article.title?.trim() || '');
+        if (pageTitle) {
+            // Check if markdown already starts with this exact H1 (allowing for leading whitespace)
+            const normalizedTitle = pageTitle.replace(/\s+/g, ' ');
+            const markdownFirstLine = markdown.trimStart().split('\n')[0] || '';
+            const existingH1Match = markdownFirstLine.match(/^#\s+(.+)$/);
+            const existingH1Text = existingH1Match ? existingH1Match[1].replace(/\s+/g, ' ').trim() : '';
+
+            // Only inject if markdown doesn't already start with this H1
+            if (!existingH1Match || existingH1Text !== normalizedTitle) {
+                markdown = `# ${pageTitle}\n\n${markdown}`;
+                logger.debug(`[Readability Debug] Injected page title as H1: "${pageTitle}"`);
+            } else {
+                logger.debug(`[Readability Debug] H1 "${pageTitle}" already present in markdown`);
+            }
+        }
+
+        logger.debug(`Markdown conversion complete (${markdown.length} chars)`);
+        return markdown;
     }
 
     /**
