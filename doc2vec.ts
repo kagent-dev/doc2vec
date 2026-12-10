@@ -715,14 +715,25 @@ export class Doc2Vec {
         const pointIdKey = `point_ids_by_position:${urlPrefix}`;
         const repairPointIds = dbConnection.type === 'qdrant'
             && (await DatabaseManager.getMetadataValue(dbConnection, pointIdKey, undefined, logger)) !== 'true';
-        const forceFullSync = syncCompleteValue !== 'true' || repairPointIds;
-        if (forceFullSync && syncCompleteValue === 'true') {
+        // The markdown store learned to record where a page's URL redirects to
+        // (final_url). Rows written before that have none, and an unchanged
+        // page is never written again, so one pass over every page fills them.
+        const finalUrlKey = `markdown_final_url:${urlPrefix}`;
+        // Not when the store cannot record them (see MarkdownStore.storesFinalUrl):
+        // the pass would run, record nothing, and mark itself done.
+        const recordFinalUrls = useMarkdownStore
+            && this.markdownStore!.storesFinalUrl
+            && (await DatabaseManager.getMetadataValue(dbConnection, finalUrlKey, undefined, logger)) !== 'true';
+        const forceFullSync = syncCompleteValue !== 'true' || repairPointIds || recordFinalUrls;
+        if (forceFullSync && syncCompleteValue === 'true' && repairPointIds) {
             logger.info('Processing all pages once to restore chunks shared between pages (per-page Qdrant point ids); unchanged pages are not re-embedded');
+        } else if (forceFullSync && syncCompleteValue === 'true') {
+            logger.info('Processing all pages once to record each page\'s redirect target in the markdown store; unchanged pages are not re-embedded');
         } else if (forceFullSync) {
             logger.info('Full sync has not yet completed for this source — forcing processing of all pages (bypassing lastmod/ETag skip)');
         }
 
-        const crawlResult = await this.contentProcessor.crawlWebsite(config.url, config, async (url, content) => {
+        const crawlResult = await this.contentProcessor.crawlWebsite(config.url, config, async (url, content, finalUrl) => {
             visitedUrls.add(url);
 
             logger.info(`Processing content from ${url} (${content.length} chars markdown)`);
@@ -739,7 +750,7 @@ export class Doc2Vec {
                 // Store the generated markdown in Postgres
                 if (useMarkdownStore) {
                     try {
-                        await this.markdownStore!.upsertMarkdown(url, config.product_name, content);
+                        await this.markdownStore!.upsertMarkdown(url, config.product_name, content, finalUrl);
                     } catch (pgError) {
                         logger.error(`Failed to store markdown in Postgres for ${url}:`, pgError);
                     }
@@ -805,6 +816,9 @@ export class Doc2Vec {
                 await DatabaseManager.setMetadataValue(dbConnection, syncCompleteKey, 'true', logger, this.embeddingDimension);
                 if (repairPointIds) {
                     await DatabaseManager.setMetadataValue(dbConnection, pointIdKey, 'true', logger, this.embeddingDimension);
+                }
+                if (recordFinalUrls) {
+                    await DatabaseManager.setMetadataValue(dbConnection, finalUrlKey, 'true', logger, this.embeddingDimension);
                 }
                 logger.info('Full sync completed successfully — subsequent runs will use normal caching');
             }
