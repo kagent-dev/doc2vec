@@ -2385,6 +2385,25 @@ describe('ContentProcessor', () => {
             expect(lastmodStore.set).toHaveBeenCalledWith('https://example.com', '2026-02-10');
         });
 
+        it('should key a redirected page on the requested URL and pass the final URL along', async () => {
+            // A site that renamed /docs/1.x/ to /docs/latest/ and redirects the
+            // old paths: the source still names the old prefix.
+            const oldUrl = 'https://example.com/docs/1.x/page/';
+            const newUrl = 'https://example.com/docs/latest/page/';
+            vi.spyOn(processor as any, 'processPage').mockResolvedValue({
+                content: '# Page', links: [], finalUrl: newUrl,
+            });
+
+            const visited = new Set<string>();
+            const processContent = vi.fn().mockResolvedValue(true);
+            const config: WebsiteSourceConfig = { ...websiteConfig, url: oldUrl };
+
+            await processor.crawlWebsite(oldUrl, config, processContent, testLogger, visited);
+
+            expect(processContent).toHaveBeenCalledTimes(1);
+            expect(processContent).toHaveBeenCalledWith(oldUrl, '# Page', newUrl);
+        });
+
         it('should pre-seed queue with known URLs', async () => {
             vi.spyOn(processor as any, 'processPage')
                 .mockResolvedValueOnce({ content: '# Page 1', links: [], finalUrl: 'https://example.com' })
@@ -2740,7 +2759,7 @@ describe('ContentProcessor', () => {
 
             expect(launchSpy).toHaveBeenCalledTimes(1);
             expect(processPageSpy).toHaveBeenCalledTimes(1);
-            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Rendered by SPA');
+            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Rendered by SPA', 'https://example.com');
         });
 
         it('falls back to Puppeteer in auto mode on HTTP 403/503 challenge responses', async () => {
@@ -2769,7 +2788,7 @@ describe('ContentProcessor', () => {
 
             expect(launchSpy).toHaveBeenCalledTimes(1);
             expect(processPageSpy).toHaveBeenCalledTimes(1);
-            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Passed Challenge');
+            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Passed Challenge', 'https://example.com');
         });
 
         it('never launches Puppeteer in http-only mode and reports 404 without browser fallback', async () => {

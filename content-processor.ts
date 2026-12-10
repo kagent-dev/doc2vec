@@ -478,7 +478,7 @@ export class ContentProcessor {
     async crawlWebsite(
         baseUrl: string,
         sourceConfig: WebsiteSourceConfig,
-        processPageContent: (url: string, content: string) => Promise<boolean>,
+        processPageContent: (url: string, content: string, finalUrl?: string) => Promise<boolean>,
         parentLogger: Logger,
         visitedUrls: Set<string>,
         options?: {
@@ -975,7 +975,7 @@ export class ContentProcessor {
 
                     let contentProcessedSuccessfully = false;
                     if (result.content !== null) {
-                        contentProcessedSuccessfully = await processPageContent(url, result.content);
+                        contentProcessedSuccessfully = await processPageContent(url, result.content, result.finalUrl || url);
                         if (Utils.isPdfUrl(url)) {
                             pdfProcessedCount++;
                         } else {
