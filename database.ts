@@ -5,12 +5,15 @@ import * as sqliteVec from "sqlite-vec";
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { Logger } from './logger';
 import { Utils } from './utils';
+import { DOC_FIELD_NAMES, pickDocFields } from './doc-metadata';
 import { 
     SourceConfig, 
     DatabaseConnection, 
     SqliteDB, 
     QdrantDB, 
     DocumentChunk,
+    DocFields,
+    StoredChunk,
     SqliteDatabaseParams,
     QdrantDatabaseParams,
     LocalDirectorySourceConfig
@@ -51,6 +54,7 @@ export class DatabaseManager {
                 );
             `);
             this.ensureChunkDatesTable(db);
+            this.ensureDocFieldsTable(db);
             logger.info(`SQLite database initialized successfully`);
             return { db, type: 'sqlite' };
         } else if (dbConfig.type === 'qdrant') {
@@ -319,15 +323,22 @@ export class DatabaseManager {
     }
 
     // Payload fields filtered on every sync (hash lookups, URL deletions,
-    // metadata exclusion) and MCP query. Creating keyword/bool indexes turns
-    // full-collection payload scans into indexed lookups.
-    static readonly QDRANT_PAYLOAD_INDEXES: ReadonlyArray<{ field_name: string; field_schema: 'keyword' | 'bool' }> = [
+    // metadata exclusion) and MCP query, and the document fields that readers
+    // filter or sort by. Creating indexes turns full-collection payload scans
+    // into indexed lookups. The document fields come last: a server too old for
+    // a datetime index still gets the others.
+    static readonly QDRANT_PAYLOAD_INDEXES: ReadonlyArray<{ field_name: string; field_schema: 'keyword' | 'bool' | 'datetime' }> = [
         { field_name: 'url', field_schema: 'keyword' },
         { field_name: 'is_metadata', field_schema: 'bool' },
         { field_name: 'product_name', field_schema: 'keyword' },
         { field_name: 'version', field_schema: 'keyword' },
         { field_name: 'repo', field_schema: 'keyword' },
         { field_name: 'branch', field_schema: 'keyword' },
+        { field_name: 'doc_kind', field_schema: 'keyword' },
+        { field_name: 'doc_state', field_schema: 'keyword' },
+        { field_name: 'content_updated_at', field_schema: 'datetime' },
+        { field_name: 'doc_created_at', field_schema: 'datetime' },
+        { field_name: 'doc_last_activity_at', field_schema: 'datetime' },
     ];
 
     /**
@@ -632,10 +643,50 @@ export class DatabaseManager {
         `);
     }
 
+    /**
+     * The document fields (doc_title, content_updated_at, ...) live in a companion
+     * table for the same reason as the dates above. A reader that does not know
+     * the table is unaffected.
+     *
+     * The key is the position in the document and not chunk_id: chunk_id is a
+     * hash of the text, vec0 does not enforce its UNIQUE, and two documents with
+     * the same text (a bot's comment) share it but not their title and dates.
+     * Reads compare chunk_id too, so the row of a replaced chunk never counts.
+     */
+    static ensureDocFieldsTable(db: Database): void {
+        db.exec(`
+            CREATE TABLE IF NOT EXISTS vec_chunk_doc_fields (
+                url         TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                chunk_id    TEXT NOT NULL,
+                ${DOC_FIELD_NAMES.map((name) => `${name} TEXT`).join(',\n                ')},
+                PRIMARY KEY (url, chunk_index)
+            );
+        `);
+    }
+
+    /** Joins the fields `f` of a chunk to its row `v` of vec_items. */
+    static readonly SQLITE_DOC_FIELDS_JOIN =
+        'LEFT JOIN vec_chunk_doc_fields f ON f.url = v.url AND f.chunk_index = v.chunk_index AND f.chunk_id = v.chunk_id';
+
+    /** `source` gives url, chunk_index and chunk_id, then one value for each field. */
+    private static docFieldsUpsertSQL(source: string): string {
+        return `
+            INSERT INTO vec_chunk_doc_fields (url, chunk_index, chunk_id, ${DOC_FIELD_NAMES.join(', ')})
+            ${source}
+            ON CONFLICT(url, chunk_index) DO UPDATE SET ${['chunk_id', ...DOC_FIELD_NAMES].map((name) => `${name} = excluded.${name}`).join(', ')}
+        `;
+    }
+
+    private static docFieldValues(fields: DocFields): Array<string | null> {
+        return DOC_FIELD_NAMES.map((name) => fields[name] ?? null);
+    }
+
     static prepareSQLiteStatements(db: Database) {
         let cached = this.columnCache.get(db);
         if (!cached) {
             this.ensureChunkDatesTable(db);
+            this.ensureDocFieldsTable(db);
             cached = {
                 hasBranch: this.hasColumn(db, 'branch'),
                 hasRepo: this.hasColumn(db, 'repo')
@@ -691,6 +742,7 @@ export class DatabaseManager {
                 INSERT INTO vec_chunk_dates (chunk_id, created_at) VALUES (?, ?)
                 ON CONFLICT(chunk_id) DO UPDATE SET created_at = excluded.created_at
             `),
+            docFieldsStmt: db.prepare(this.docFieldsUpsertSQL(`VALUES (?, ?, ?, ${DOC_FIELD_NAMES.map(() => '?').join(', ')})`)),
             hasBranchColumn,
             hasRepoColumn
         };
@@ -710,7 +762,7 @@ export class DatabaseManager {
         logger: Logger
     ) {
         if (items.length === 0) return;
-        const { insertStmt, updateStmt, touchDateStmt, hasBranchColumn, hasRepoColumn } = this.prepareSQLiteStatements(db);
+        const { insertStmt, updateStmt, touchDateStmt, docFieldsStmt, hasBranchColumn, hasRepoColumn } = this.prepareSQLiteStatements(db);
         const now = new Date().toISOString();
 
         const transaction = db.transaction(() => {
@@ -777,6 +829,7 @@ export class DatabaseManager {
                 }
 
                 touchDateStmt.run(chunk.metadata.chunk_id, now);
+                docFieldsStmt.run(chunk.metadata.url, chunkIndex, chunk.metadata.chunk_id, ...this.docFieldValues(pickDocFields(chunk.metadata)));
             }
         });
 
@@ -852,6 +905,7 @@ export class DatabaseManager {
                         chunk_index: chunk.metadata.chunk_index,
                         total_chunks: chunk.metadata.total_chunks,
                         created_at: createdAt,
+                        ...pickDocFields(chunk.metadata),
                     },
                 };
             });
@@ -1162,6 +1216,200 @@ export class DatabaseManager {
             // On error, return empty array so the caller treats it as "changed" (safe default)
             return [];
         }
+    }
+
+    // ─── Document fields of stored chunks ───────────────────────────────────
+
+    /**
+     * The stored chunks of the given documents, by URL. Throws when the database
+     * cannot be read. Without `withText` the text is not read and stays empty.
+     */
+    static async getStoredChunks(dbConnection: DatabaseConnection, urls: string[], withText: boolean = true): Promise<Map<string, StoredChunk[]>> {
+        const byUrl = new Map<string, StoredChunk[]>();
+        const add = (id: string | number, row: any): void => {
+            const chunk: StoredChunk = {
+                id,
+                url: row.url,
+                hash: row.hash ?? '',
+                chunk_index: typeof row.chunk_index === 'number' ? row.chunk_index : null,
+                total_chunks: typeof row.total_chunks === 'number' ? row.total_chunks : null,
+                heading_hierarchy: DatabaseManager.parseHierarchy(row.heading_hierarchy),
+                content: row.content ?? '',
+                fields: pickDocFields(row),
+            };
+            const chunks = byUrl.get(chunk.url);
+            if (chunks) chunks.push(chunk);
+            else byUrl.set(chunk.url, [chunk]);
+        };
+        if (urls.length === 0) return byUrl;
+
+        const columns = ['url', 'hash', 'chunk_index', 'total_chunks', 'heading_hierarchy', ...(withText ? ['content'] : [])];
+        if (dbConnection.type === 'sqlite') {
+            const rows = dbConnection.db.prepare(`
+                SELECT v.rowid AS id, ${columns.map((c) => `v.${c}`).join(', ')}, ${DOC_FIELD_NAMES.map((c) => `f.${c}`).join(', ')}
+                FROM vec_items v ${this.SQLITE_DOC_FIELDS_JOIN}
+                WHERE v.url IN (${urls.map(() => '?').join(', ')})
+            `).all(...urls);
+            for (const row of rows) add(row.id, row);
+            return byUrl;
+        }
+        const filter = {
+            must: [{ key: 'url', match: { any: urls } }],
+            must_not: [{ key: 'is_metadata', match: { value: true } }],
+        };
+        for await (const points of DatabaseManager.scrollQdrant(dbConnection, filter, [...columns, ...DOC_FIELD_NAMES], 256)) {
+            for (const point of points) add(point.id, point.payload ?? {});
+        }
+        return byUrl;
+    }
+
+    private static parseHierarchy(value: unknown): string[] {
+        if (Array.isArray(value)) return value.map(String);
+        try {
+            const parsed = typeof value === 'string' ? JSON.parse(value) : [];
+            return Array.isArray(parsed) ? parsed.map(String) : [];
+        } catch {
+            return [];
+        }
+    }
+
+    /** Reads every matching point, one page at a time. */
+    private static async *scrollQdrant(db: QdrantDB, filter: any, fields: string[], limit: number): AsyncGenerator<any[]> {
+        let offset: any = undefined;
+        do {
+            const currentOffset = offset;
+            const page: any = await DatabaseManager.retryTransientQdrant(
+                () => db.client.scroll(db.collectionName, {
+                    limit,
+                    offset: currentOffset,
+                    with_payload: { include: fields },
+                    with_vector: false,
+                    filter,
+                }),
+                undefined,
+                `scroll(${db.collectionName})`
+            );
+            yield page?.points ?? [];
+            offset = page?.next_page_offset;
+        } while (offset !== null && offset !== undefined);
+    }
+
+    /**
+     * Chunks that no version with document fields has written yet, in pages.
+     * doc_kind is the marker, because every source type sets it. The prefix or
+     * the product keeps a shared database's other sources out.
+     */
+    static async *chunksWithoutDocKind(
+        dbConnection: DatabaseConnection,
+        source: { urlPrefix: string } | { product_name: string; version: string }
+    ): AsyncGenerator<Array<{ id: string | number; url: string; section: string }>> {
+        const inSource = (row: any): boolean => !('urlPrefix' in source) || String(row?.url ?? '').startsWith(source.urlPrefix);
+        if (dbConnection.type === 'sqlite') {
+            const [where, params] = 'urlPrefix' in source
+                ? [`substr(v.url, 1, ?) = ?`, [source.urlPrefix.length, source.urlPrefix]]
+                : [`v.product_name = ? AND v.version = ?`, [source.product_name, source.version]];
+            yield dbConnection.db.prepare(`
+                SELECT v.rowid AS id, v.url, v.section
+                FROM vec_items v ${this.SQLITE_DOC_FIELDS_JOIN}
+                WHERE ${where} AND f.doc_kind IS NULL
+            `).all(...params);
+            return;
+        }
+        const filter = {
+            must: [
+                { is_empty: { key: 'doc_kind' } },
+                ...('urlPrefix' in source
+                    ? [{ key: 'url', match: { text: source.urlPrefix } }]
+                    : [
+                        { key: 'product_name', match: { value: source.product_name } },
+                        { key: 'version', match: { value: source.version } },
+                    ]),
+            ],
+            must_not: [{ key: 'is_metadata', match: { value: true } }],
+        };
+        for await (const points of DatabaseManager.scrollQdrant(dbConnection, filter, ['url', 'section'], 1000)) {
+            yield points
+                .filter((point) => inSource(point.payload))
+                .map((point) => ({ id: point.id, url: point.payload.url, section: point.payload.section ?? '' }));
+        }
+    }
+
+    static readonly QDRANT_PAYLOAD_OPERATIONS = 100;
+
+    /**
+     * Makes the document fields of stored chunks equal to `fields`, and leaves
+     * everything else (text, vectors, created_at) as it is. A chunk that already
+     * has these fields is not written.
+     * @returns how many chunks were written
+     */
+    static async writeDocFields(
+        dbConnection: DatabaseConnection,
+        changes: Array<{ chunk: Pick<StoredChunk, 'id' | 'fields'>; fields: DocFields }>
+    ): Promise<number> {
+        const differing = changes.filter(({ chunk, fields }) =>
+            DOC_FIELD_NAMES.some((name) => (chunk.fields[name] ?? '') !== (fields[name] ?? '')));
+        if (differing.length === 0) return 0;
+
+        if (dbConnection.type === 'sqlite') {
+            const db: Database = dbConnection.db;
+            const upsert = db.prepare(this.docFieldsUpsertSQL(
+                `SELECT url, chunk_index, chunk_id, ${DOC_FIELD_NAMES.map(() => '?').join(', ')} FROM vec_items WHERE rowid = ?`
+            ));
+            db.transaction(() => {
+                for (const { chunk, fields } of differing) upsert.run(...this.docFieldValues(fields), chunk.id);
+            })();
+            return differing.length;
+        }
+
+        // Most chunks of a document change in the same way: one operation each.
+        // set_payload adds keys; it must never be overwrite_payload, which
+        // would drop the chunk text.
+        const operations = new Map<string, any>();
+        const addTo = (operation: 'set_payload' | 'delete_payload', body: object, id: string | number): void => {
+            const key = operation + JSON.stringify(body);
+            const existing = operations.get(key);
+            if (existing) existing[operation].points.push(id);
+            else operations.set(key, { [operation]: { ...body, points: [id] } });
+        };
+        for (const { chunk, fields } of differing) {
+            const names = DOC_FIELD_NAMES.filter((name) => (chunk.fields[name] ?? '') !== (fields[name] ?? ''));
+            const set = names.filter((name) => fields[name]);
+            const unset = names.filter((name) => !fields[name]);
+            if (set.length > 0) addTo('set_payload', { payload: Object.fromEntries(set.map((name) => [name, fields[name]])) }, chunk.id);
+            if (unset.length > 0) addTo('delete_payload', { keys: unset }, chunk.id);
+        }
+        const all = [...operations.values()];
+        for (let i = 0; i < all.length; i += DatabaseManager.QDRANT_PAYLOAD_OPERATIONS) {
+            await DatabaseManager.retryTransientQdrant(
+                () => dbConnection.client.batchUpdate(dbConnection.collectionName, {
+                    wait: true,
+                    operations: all.slice(i, i + DatabaseManager.QDRANT_PAYLOAD_OPERATIONS),
+                }),
+                undefined,
+                `batchUpdate(${dbConnection.collectionName})`
+            );
+        }
+        return differing.length;
+    }
+
+    /**
+     * Brings the document fields of an unchanged document up to date. `chunks`
+     * has the same texts as the stored chunks; the same text can occur twice in
+     * a document, so the position decides between equal hashes.
+     * @returns how many chunks were written
+     */
+    static async updateDocFields(
+        dbConnection: DatabaseConnection,
+        url: string,
+        chunks: Array<{ hash: string; chunk: DocumentChunk }>
+    ): Promise<number> {
+        const stored = (await this.getStoredChunks(dbConnection, [url], false)).get(url) ?? [];
+        const changes = stored.flatMap((storedChunk) => {
+            const sameText = chunks.filter(({ hash }) => hash === storedChunk.hash);
+            const match = sameText.find(({ chunk }) => chunk.metadata.chunk_index === storedChunk.chunk_index) ?? sameText[0];
+            return match ? [{ chunk: storedChunk, fields: pickDocFields(match.chunk.metadata) }] : [];
+        });
+        return this.writeDocFields(dbConnection, changes);
     }
 
     static removeObsoleteFilesSQLite(

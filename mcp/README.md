@@ -302,6 +302,7 @@ The server implements three tools:
 - Provide either `productName` or `dbName`.
 - If `dbName` is provided, `productName` will be used to filter results within that database.
 - Results include `chunk_index` and `total_chunks` when available, so clients can request neighboring chunks.
+- Results say what a chunk's document is and when the text was written, when the database has it (written by doc2vec 2.23.0 or later): title, kind, state, `Content updated` (when the newest text in the chunk was written), and when the document was created, updated, last active and closed. All times are UTC. A date without a time means that only the day is known.
 - When `VECTOR_DB_TYPE=qdrant`, `dbName` maps to the Qdrant collection name. If `dbName` is omitted, the server derives a collection name from `productName` and `version` (e.g. `my_product_1.2.0`).
 
 ### query_code
@@ -336,6 +337,7 @@ The server implements three tools:
 - If `dbName` is provided, `productName` will be used to filter results within that database.
 - Range filtering (`startIndex`/`endIndex`) requires the `chunk_index` column in the database. For older databases without this column, the tool will return all chunks and log a warning if range parameters are provided.
 - Results include `chunk_index` and `total_chunks` metadata when available (new format databases only).
+- Results include the same document fields as `query_documentation` when available.
 - When `VECTOR_DB_TYPE=qdrant`, `dbName` maps to the Qdrant collection name. If `dbName` is omitted, the server derives a collection name from `productName` and `version`.
 
 ## Integration Examples

@@ -4,10 +4,14 @@ import * as sqliteVec from 'sqlite-vec';
 import * as yaml from 'js-yaml';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { NotFoundError, ValidationError } from './types';
+import { DOC_FIELD_NAMES, pickDocFields } from '../doc-metadata';
+import { DatabaseManager } from '../database';
+import { DocFields } from '../types';
 
 const MAX_CHUNKS = 500;
 
-export interface ChunkRecord {
+/** The document fields (doc_title, content_updated_at, ...) are present only when the chunk has them. */
+export interface ChunkRecord extends DocFields {
     chunk_id: string;
     url: string;
     product_name: string | null;
@@ -115,15 +119,19 @@ function lookupSqlite(dbPath: string, url: string): ChunkRecord[] {
 
     try {
         sqliteVec.load(db);
-        const hasDates = db
-            .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vec_chunk_dates'`)
-            .get() !== undefined;
+        const hasTable = (name: string): boolean => db
+            .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+            .get(name) !== undefined;
+        const hasDates = hasTable('vec_chunk_dates');
+        const hasDocFields = hasTable('vec_chunk_doc_fields');
         const rows = db.prepare(`
             SELECT v.chunk_id, v.url, v.product_name, v.version, v.section, v.heading_hierarchy,
                    v.chunk_index, v.total_chunks, v.hash, v.content
                    ${hasDates ? ', d.created_at AS created_at' : ', NULL AS created_at'}
+                   ${hasDocFields ? DOC_FIELD_NAMES.map((name) => `, f.${name}`).join('') : ''}
             FROM vec_items v
             ${hasDates ? 'LEFT JOIN vec_chunk_dates d ON d.chunk_id = v.chunk_id' : ''}
+            ${hasDocFields ? DatabaseManager.SQLITE_DOC_FIELDS_JOIN : ''}
             WHERE v.url = ?
             LIMIT ${MAX_CHUNKS}
         `).all(url) as any[];
@@ -139,6 +147,7 @@ function lookupSqlite(dbPath: string, url: string): ChunkRecord[] {
             total_chunks: row.total_chunks === null || row.total_chunks === undefined ? null : Number(row.total_chunks),
             hash: row.hash ?? null,
             created_at: row.created_at ?? null,
+            ...pickDocFields(row),
             content: String(row.content ?? ''),
         })));
     } finally {
@@ -173,6 +182,7 @@ async function lookupQdrant(client: QdrantClient, collectionName: string, url: s
                 total_chunks: p.total_chunks === null || p.total_chunks === undefined ? null : Number(p.total_chunks),
                 hash: p.hash ?? null,
                 created_at: p.created_at ?? null,
+                ...pickDocFields(p),
                 content: String(p.content ?? ''),
             });
             if (chunks.length >= MAX_CHUNKS) return sortChunks(chunks);

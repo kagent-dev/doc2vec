@@ -2401,7 +2401,7 @@ describe('ContentProcessor', () => {
             await processor.crawlWebsite(oldUrl, config, processContent, testLogger, visited);
 
             expect(processContent).toHaveBeenCalledTimes(1);
-            expect(processContent).toHaveBeenCalledWith(oldUrl, '# Page', newUrl);
+            expect(processContent).toHaveBeenCalledWith(oldUrl, '# Page', newUrl, {});
         });
 
         it('should pre-seed queue with known URLs', async () => {
@@ -2759,7 +2759,7 @@ describe('ContentProcessor', () => {
 
             expect(launchSpy).toHaveBeenCalledTimes(1);
             expect(processPageSpy).toHaveBeenCalledTimes(1);
-            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Rendered by SPA', 'https://example.com');
+            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Rendered by SPA', 'https://example.com', {});
         });
 
         it('falls back to Puppeteer in auto mode on HTTP 403/503 challenge responses', async () => {
@@ -2788,7 +2788,7 @@ describe('ContentProcessor', () => {
 
             expect(launchSpy).toHaveBeenCalledTimes(1);
             expect(processPageSpy).toHaveBeenCalledTimes(1);
-            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Passed Challenge', 'https://example.com');
+            expect(processContent).toHaveBeenCalledWith('https://example.com', '# Passed Challenge', 'https://example.com', {});
         });
 
         it('never launches Puppeteer in http-only mode and reports 404 without browser fallback', async () => {

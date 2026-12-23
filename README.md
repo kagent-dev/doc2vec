@@ -37,6 +37,7 @@ Run it two ways:
 *   **HTML to Markdown:** Converts extracted HTML to clean Markdown using `turndown`, preserving code blocks and basic formatting.
     *   **Clean Heading Text:** Automatically removes anchor links (like `[](#section-id)`) from heading text for cleaner hierarchy display.
 *   **Intelligent Chunking:** Splits Markdown content into manageable chunks based on headings and token limits, preserving context.
+*   **[Document Metadata](#document-fields):** Stores with every chunk what kind of document it comes from, its title and state, when the document was created and updated, and when the text of the chunk itself was written, so that searches can filter and sort by date.
 *   **Vector Embeddings:** Generates embeddings for each chunk using OpenAI or Azure OpenAI (configurable).
 *   **Vector Storage:** Supports storing chunks, metadata, and embeddings in:
     *   **SQLite:** Using `better-sqlite3` and the `sqlite-vec` extension for efficient vector search.
@@ -48,7 +49,7 @@ Run it two ways:
 *   **Multi-Layer Change Detection:** Four layers of change detection minimize unnecessary re-processing:
     1. **Sitemap `lastmod`:** When available, compares the sitemap's `<lastmod>` date against the stored value — skips without any HTTP request. Child URLs inherit `lastmod` from their most specific parent directory.
     2. **ETag via HEAD request:** For URLs without `lastmod`, sends a lightweight HEAD request and compares the ETag header against the stored value. Adaptive backoff prevents rate limiting (starts at 0ms delay, increases on 429 responses, decays on success).
-    3. **Content hash comparison:** After full page load, compares chunk content hashes against stored values — skips embedding if content is unchanged.
+    3. **Content hash comparison:** After full page load, compares chunk content hashes against stored values — skips embedding if content is unchanged. When only the [document fields](#document-fields) changed, such as a state or a date, only those are written.
     4. **Embedding:** Only re-embeds chunks when content has actually changed.
     
     ETag and lastmod values are only stored when chunking and embedding succeed, ensuring failed pages are retried on the next run.
@@ -77,6 +78,88 @@ Each chunk stored in the database includes rich metadata that enables powerful r
 | `hash` | string | Content hash for change detection |
 | `chunk_index` | number | Position of this chunk within the page (0-based) |
 | `total_chunks` | number | Total number of chunks for this page |
+| `created_at` | string | When doc2vec **indexed** the chunk. This is not a date of the document: see below |
+
+### Document Fields
+
+Each chunk also says what its document is and when it was written. A field is present only when its value is known: doc2vec never writes the sync time or a guess as a document date.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `doc_title` | string | Title of the document, without a prefix such as `Issue #12:` |
+| `doc_kind` | string | `issue`, `pull_request`, `ticket`, `article`, `page`, `file` or `code` |
+| `doc_state` | string | GitHub: `open`, `closed` or `merged`. Zendesk tickets: the ticket status |
+| `doc_state_reason` | string | GitHub: `completed`, `not_planned`, `duplicate` or `reopened` |
+| `doc_created_at` | datetime | When the document was opened or published |
+| `doc_updated_at` | datetime | The platform's own "updated" value. Labels, bots and automatic closing change it too, and so does an internal Zendesk comment that is not stored |
+| `doc_last_activity_at` | datetime | The last stored comment. Without comments: the creation of an issue or ticket, or the last change of a page or file |
+| `doc_closed_at` | datetime | GitHub: when the issue or pull request was closed. With `doc_state: merged` it is the time of the merge |
+| `content_updated_at` | datetime | When the newest text in **this chunk** was written at the source. Not the time of indexing: that is `created_at` |
+
+All times are ISO 8601 in UTC (`2025-07-15T10:20:30.000Z`), so they also sort as text. Midnight UTC means that only the day is known.
+
+#### Where each field comes from
+
+| Field | `github` | `zendesk` tickets | `zendesk` articles | `website` | `local_directory`, `s3` |
+|-------|----------|-------------------|--------------------|-----------|-------------------------|
+| `doc_title` | Issue title | Subject | Article title | First H1, else `<title>` | Front matter `title`, else the first H1, else the path or object key. HTML files: the first H1, else `<title>`, else the path |
+| `doc_kind` | `issue` or `pull_request` | `ticket` | `article` | `page` | `file` |
+| `doc_state` | API `state`, or `merged` when the API gives a merge time | API `status` | - | - | - |
+| `doc_state_reason` | API `state_reason` | - | - | - | - |
+| `doc_created_at` | API `created_at` | API `created_at` | API `created_at` | Page metadata: published | Front matter: created. HTML files: page metadata |
+| `doc_updated_at` | API `updated_at` | API `updated_at` | API `updated_at` | Page metadata: modified. Optionally the sitemap (`use_sitemap_lastmod`) | Front matter: updated. HTML files: page metadata. `s3`: optionally the upload time (`use_last_modified`) |
+| `doc_last_activity_at` | Last comment, else `doc_created_at` | Last stored comment, else `doc_created_at` | The later of created and updated | The later of created and updated | The later of created and updated |
+| `doc_closed_at` | API `closed_at` | - | - | - | - |
+| `content_updated_at` | Last message in the chunk | Last message in the chunk | `doc_last_activity_at` | `doc_last_activity_at` | `doc_last_activity_at` |
+
+*   **Page metadata** is `article:published_time` and `article:modified_time`, else JSON-LD `datePublished` and `dateModified`, else the same names as `itemprop`. When a page states several different dates in the same form (a list of articles), none is used.
+*   **Front matter** names are listed under `front_matter_dates`, which also changes them.
+*   **`code`** sets only `doc_kind` (`code`) and `doc_title` (the path of the file). It has no dates: the modification time of a checkout is the time of the clone.
+*   **Messages** are the description and the comments of an issue or ticket. Each has the time when it was posted; a later edit does not move it. A chunk can hold several short comments, and then the last one counts.
+
+#### Filtering by date
+
+*   For **text** from a period, use `content_updated_at`. An issue can run for years, so its first chunk can be much older than its last one.
+*   For **documents** with recent activity, use `doc_last_activity_at`. `doc_updated_at` also moves for labels, bots and automatic closing.
+
+In Qdrant:
+
+```json
+{
+  "filter": {
+    "must": [
+      { "key": "content_updated_at", "range": { "gte": "2025-11-01T00:00:00Z", "lt": "2025-12-01T00:00:00Z" } },
+      { "key": "doc_kind", "match": { "value": "issue" } }
+    ]
+  }
+}
+```
+
+A comment of October that shares its chunk with a comment of November counts for November. A chunk without a time never matches a date filter. In Qdrant, `doc_kind` and `doc_state` have a keyword index, and `content_updated_at`, `doc_created_at` and `doc_last_activity_at` have a datetime index.
+
+In SQLite the fields are in the table `vec_chunk_doc_fields`. Join it on the position and on the chunk id, because two documents with the same text share a `chunk_id`:
+
+```sql
+SELECT v.url, v.content, f.doc_title, f.content_updated_at
+FROM vec_items v
+JOIN vec_chunk_doc_fields f
+  ON f.url = v.url AND f.chunk_index = v.chunk_index AND f.chunk_id = v.chunk_id
+WHERE f.content_updated_at >= '2025-11-01T00:00:00.000Z' AND f.content_updated_at < '2025-12-01T00:00:00.000Z'
+ORDER BY f.content_updated_at;
+```
+
+#### Existing data
+
+Chunks stored before version 2.23.0 get the document fields on the next sync, one time per source. No configuration is needed, no text changes and nothing is embedded again for it. If the pass stops, the sync still succeeds and the next sync continues it.
+
+*   **GitHub:** doc2vec reads the issue list from `start_date` again (100 issues per request, no request per issue) for the title, kind, state and dates. It pauses until the next sync when less than a tenth of the API quota is left. The times of comments come from the stored text, which holds only the day, in the time zone of the process that wrote it. They are midnight UTC of that day, or the creation time of the issue when that is later.
+*   **Zendesk:** tickets are filled from their stored text, with the same precision. Articles are filled from the article list.
+*   **Websites and S3:** every page or object is processed once, bypassing the `lastmod`/ETag or timestamp shortcuts. A page whose text did change is embedded as usual.
+*   **Local directories and code:** filled from the files, or from the stored path.
+
+An issue or ticket that is updated later is stored again with exact times. When stored chunks of a document are missing, its other chunks get only the fields that are certain, and the log says how many documents that concerns.
+
+Old pull requests can still have a text that starts with `Issue #N`. Their `doc_kind` is right; the text changes when the pull request is updated.
 
 ### Page Reconstruction
 
@@ -198,6 +281,7 @@ Configuration is managed through two files:
         For websites (`type: 'website'`):
         *   `url`: The starting URL for crawling the documentation site.
         *   `sitemap_url`: (Optional) URL to the site's XML sitemap for discovering additional pages not linked in navigation.
+        *   `use_sitemap_lastmod`: (Optional, default: `false`) Use the sitemap's `<lastmod>` as `doc_updated_at` when a page states no date itself. Many site generators write the time of the build there, which would date every page to the last deployment: turn it on only after a look at the sitemap.
         *   `render_mode`: (Optional) `'auto'` (default), `'http'`, or `'browser'`. In `'auto'` mode, doc2vec fetches raw HTML over plain HTTP first (following `<meta http-equiv="refresh">` redirects and decoding Cloudflare emails) and only falls back to headless Chromium for pages that require client-side JS rendering or return `403`/`503`. Set `'browser'` to always use Chromium, or `'http'` to never launch a browser. Can also be set globally via the `DOC2VEC_RENDER_MODE` environment variable.
         *   `markdown_store`: (Optional) Set to `true` to store generated markdown in the Postgres markdown store (requires top-level `markdown_store` config). Defaults to `false`.
         
@@ -211,6 +295,9 @@ Configuration is managed through two files:
         *   `exclude_extensions`: (Optional) Array of file extensions to exclude.
         *   `recursive`: (Optional) Whether to traverse subdirectories (defaults to `true`).
         *   `url_rewrite_prefix` (Optional) URL prefix to rewrite `file://` URLs (e.g., `https://mydomain.com`)
+        *   `front_matter_dates`: (Optional) Which YAML front matter keys hold the dates of a file, as lists under `created` and `updated`. The first key with a valid ISO 8601 date counts. Upper and lower case, `_` and `-` make no difference, and a dot steps into a nested value (`last_update.date`). A list replaces the default names for that date:
+            *   `created`: `created`, `createdAt`, `date.created`, `published`, `publishedAt`, `publishDate`, `pubDate`, `date`
+            *   `updated`: `updated`, `updatedAt`, `updatedDate`, `lastUpdated`, `last_update.date`, `date.updated`, `lastmod`, `modified`, `lastModified`, `lastModifiedAt`
         *   `encoding`: (Optional) File encoding to use (defaults to `'utf8'`). Note: PDF files are processed as binary and this setting doesn't apply to them.
 
         For code sources (`type: 'code'`):
@@ -252,6 +339,8 @@ Configuration is managed through two files:
         *   `exclude_extensions`: (Optional) Array of file extensions to exclude.
         *   `encoding`: (Optional) Text file encoding (defaults to `'utf8'`). Does not apply to binary files (PDF, DOC, DOCX).
         *   `url_rewrite_prefix`: (Optional) URL prefix to rewrite `s3://` URLs (e.g., `'https://docs.example.com'`).
+        *   `front_matter_dates`: (Optional) The same as for local directories.
+        *   `use_last_modified`: (Optional, default: `false`) Use the object's `LastModified` as `doc_updated_at` when the file states no date itself. This is the time of the upload: turn it on only when files are uploaded when they change.
 
         **S3 user metadata resolution:** The `product_name` and `version` fields support a `metadata(...)` syntax to dynamically resolve values from S3 object user metadata. For example, `product_name: 'metadata(x-amz-meta-product-name)'` will set `product_name` to the value of the `x-amz-meta-product-name` user metadata on each S3 object. If the metadata key doesn't exist on an object, an empty string is used. Literal values (without the `metadata(...)` wrapper) work as before.
 

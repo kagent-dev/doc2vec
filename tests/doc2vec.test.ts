@@ -79,6 +79,10 @@ vi.mock('../database', () => ({
         getStoredUrlsByPrefixSQLite: vi.fn().mockReturnValue([]),
         getStoredUrlsByPrefixQdrant: vi.fn().mockResolvedValue([]),
         updateAliasQdrant: vi.fn().mockResolvedValue(undefined),
+        updateDocFields: vi.fn().mockResolvedValue(0),
+        getStoredChunks: vi.fn().mockResolvedValue(new Map()),
+        writeDocFields: vi.fn().mockResolvedValue(0),
+        chunksWithoutDocKind: vi.fn(async function* () { yield []; }),
     },
 }));
 
@@ -1096,12 +1100,12 @@ sources:
                 });
 
                 it('goes back to normal caching once recorded', async () => {
-                    const { crawl } = await runWith(qdrantConfig, 'qdrant', { 'sync_complete:': 'true', 'point_ids_by_position:': 'true' });
+                    const { crawl } = await runWith(qdrantConfig, 'qdrant', { 'sync_complete:': 'true', 'point_ids_by_position:': 'true', 'doc_fields:': 'true' });
                     expect(forceFullSyncOf(crawl)).toBe(false);
                 });
 
                 it('does not apply to SQLite, which never merged chunks', async () => {
-                    const { crawl, DatabaseManager } = await runWith(websiteConfig, 'sqlite', { 'sync_complete:': 'true' });
+                    const { crawl, DatabaseManager } = await runWith(websiteConfig, 'sqlite', { 'sync_complete:': 'true', 'doc_fields:': 'true' });
                     expect(forceFullSyncOf(crawl)).toBe(false);
                     expect(DatabaseManager.setMetadataValue).not.toHaveBeenCalledWith(
                         expect.anything(), expect.stringMatching(/^point_ids_by_position:/), expect.anything(), expect.anything(), expect.anything(),
@@ -1173,7 +1177,9 @@ sources:
                 expect(DatabaseManager.removeObsoleteFilesQdrant).not.toHaveBeenCalled();
                 expect(DatabaseManager.removeChunksByUrlSQLite).not.toHaveBeenCalled();
                 // and no marker advances, so the next run rescans the whole tree
-                expect(DatabaseManager.setMetadataValue).not.toHaveBeenCalled();
+                expect(DatabaseManager.setMetadataValue).not.toHaveBeenCalledWith(
+                    expect.anything(), expect.stringMatching(/^code_/), expect.anything(), expect.anything(), expect.anything(),
+                );
             });
         });
 
@@ -2173,6 +2179,7 @@ sources:
             const lastSync = Date.now();
             (DB.getMetadataValue as any)
                 .mockResolvedValueOnce(String(lastSync))   // s3_last_sync_*
+                .mockResolvedValueOnce('[false,null]')      // doc_fields:s3_*
                 .mockResolvedValueOnce('[]');               // s3_filelist_*
 
             const instance = makeS3Instance();
@@ -2363,6 +2370,7 @@ sources:
             // Previous run had 2 files, now bucket only has 1
             (DB.getMetadataValue as any)
                 .mockResolvedValueOnce('0')   // s3_last_sync_*
+                .mockResolvedValueOnce(undefined) // doc_fields:s3_*
                 .mockResolvedValueOnce(JSON.stringify(['file1.md', 'file2.md'])); // s3_filelist_*
 
             const instance = makeS3Instance();
