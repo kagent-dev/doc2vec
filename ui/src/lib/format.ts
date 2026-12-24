@@ -26,6 +26,11 @@ export function formatTime(iso: string | null | undefined): string {
   });
 }
 
+/** The day of a document date. In UTC, because a date without a time is stored as midnight UTC. */
+export function formatDay(iso: string): string {
+  return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
 export function relativeTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const deltaMs = new Date(iso).getTime() - Date.now();

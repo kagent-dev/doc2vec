@@ -9,11 +9,25 @@ import * as os from 'os';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { Buffer } from 'buffer';
+import { JSDOM } from 'jsdom';
 import { OpenAI, AzureOpenAI } from "openai";
 import * as dotenv from "dotenv";
 import { Logger, LogLevel } from './logger';
 import { Utils } from './utils';
 import { DatabaseManager } from './database';
+import {
+    MessageText,
+    describeGithubIssue,
+    describeHtmlPage,
+    describeStoredConversation,
+    describeTextFile,
+    describeZendeskArticle,
+    describeZendeskTicket,
+    setDocFields,
+    titleFromMarkdown,
+    toIsoUtc,
+    withDocumentTime
+} from './doc-metadata';
 import { ContentProcessor } from './content-processor';
 import {
     Config,
@@ -26,6 +40,9 @@ import {
     S3SourceConfig,
     DatabaseConnection,
     DocumentChunk,
+    DocFields,
+    FrontMatterDateKeys,
+    StoredChunk,
     BrokenLink,
     EmbeddingConfig,
     MarkdownStoreConfig,
@@ -314,7 +331,8 @@ export class Doc2Vec {
 
         // Get the last run date from the database
         const startDate = sourceConfig.start_date || '2025-01-01';
-        const lastRunDate = await DatabaseManager.getLastRunDate(dbConnection, repo, `${startDate}T00:00:00Z`, logger);
+        const defaultRunDate = `${startDate}T00:00:00Z`;
+        const lastRunDate = await DatabaseManager.getLastRunDate(dbConnection, repo, defaultRunDate, logger);
 
         // Retryable: 5xx, 429, rate-limited 403s, and network/timeout errors.
         // Everything else is deterministic — the same request fails identically,
@@ -415,9 +433,15 @@ export class Doc2Vec {
          * paging aborted the whole source and left the collection empty. The
          * Link URL already contains the opaque `after=` cursor and is passed
          * through verbatim.
+         *
+         * `onPage` gets each page with its response headers and can stop the
+         * walk by returning false.
          */
-        const fetchAllIssues = async (sinceDate: string): Promise<any[]> => {
-            let issues: any[] = [];
+        const walkIssues = async (
+            sinceDate: string,
+            onPage: (issues: any[], headers: any) => Promise<boolean | void> | boolean | void
+        ): Promise<{ pages: number; issues: number; stopped: boolean }> => {
+            let issueCount = 0;
             // sort=updated&direction=asc makes the walk stable: results are
             // ordered by the same field `since` filters on, so a page boundary
             // can't shuffle items in or out mid-walk.
@@ -435,7 +459,7 @@ export class Doc2Vec {
                 page++;
                 // Log progress every 10 pages to reduce noise
                 if (page === 1 || page % 10 === 0) {
-                    logger.debug(`Fetching issues page ${page}... (${issues.length} issues so far)`);
+                    logger.debug(`Fetching issues page ${page}... (${issueCount} issues so far)`);
                 }
 
                 const response = await requestWithRetry(url, params);
@@ -451,7 +475,10 @@ export class Doc2Vec {
                 // re-filter by created_at: an old issue that was just closed or
                 // received a new comment has an old created_at and would be
                 // dropped, leaving its status and comments permanently stale.
-                issues = issues.concat(data);
+                issueCount += data.length;
+                if (await onPage(data, response.headers ?? {}) === false) {
+                    return { pages: page, issues: issueCount, stopped: true };
+                }
 
                 const nextUrl = Utils.parseNextLink(response.headers?.link ?? response.headers?.Link);
                 // Guard against a server echoing the same cursor forever
@@ -460,7 +487,13 @@ export class Doc2Vec {
                 params = undefined; // the cursor URL is already fully-formed
             }
 
-            logger.info(`Fetched ${issues.length} issues/PRs for ${repo} across ${page} page(s)`);
+            return { pages: page, issues: issueCount, stopped: false };
+        };
+
+        const fetchAllIssues = async (sinceDate: string): Promise<any[]> => {
+            const issues: any[] = [];
+            const { pages } = await walkIssues(sinceDate, (batch) => { issues.push(...batch); });
+            logger.info(`Fetched ${issues.length} issues/PRs for ${repo} across ${pages} page(s)`);
             return issues;
         };
 
@@ -486,7 +519,7 @@ export class Doc2Vec {
             return comments;
         };
 
-        const generateMarkdownForIssue = async (issue: any): Promise<string> => {
+        const generateMarkdownForIssue = async (issue: any): Promise<MessageText> => {
             const comments = await fetchIssueComments(issue.number);
             // This endpoint returns both issues and pull requests; only PRs carry
             // a `pull_request` object. Labelling every item "Issue #N" made
@@ -499,17 +532,20 @@ export class Doc2Vec {
             md += `- **Created on:** ${new Date(issue.created_at).toDateString()}\n`;
             md += `- **Updated on:** ${new Date(issue.updated_at).toDateString()}\n`;
             md += `- **Labels:** ${issue.labels.map((l: any) => `\`${l.name}\``).join(', ') || 'None'}\n\n`;
-            md += `## Description\n\n${issue.body || '_No description._'}\n\n## Comments\n\n`;
+            md += `## Description\n\n${issue.body || '_No description._'}\n\n`;
 
+            const text = new MessageText().startMessage(toIsoUtc(issue.created_at)).append(md);
             if (comments.length === 0) {
-                md += '_No comments._\n';
-            } else {
-                for (const c of comments) {
-                    md += `### ${c.user.login} - ${new Date(c.created_at).toDateString()}\n\n${c.body}\n\n---\n\n`;
-                }
+                return text.append('## Comments\n\n_No comments._\n');
             }
-
-            return md;
+            // The section heading belongs to no message: it can end up in a chunk
+            // with the description or with the first comment
+            text.startMessage(undefined).append('## Comments\n\n');
+            for (const c of comments) {
+                text.startMessage(toIsoUtc(c.created_at))
+                    .append(`### ${c.user.login} - ${new Date(c.created_at).toDateString()}\n\n${c.body}\n\n---\n\n`);
+            }
+            return text;
         };
 
         // Chunks that could not be stored (e.g. a rejected Qdrant upsert).
@@ -533,7 +569,8 @@ export class Doc2Vec {
                 max_size: sourceConfig.max_size || Infinity
             };
             
-            const chunks = await this.contentProcessor.chunkMarkdown(markdown, issueConfig, url);
+            const chunks = await this.contentProcessor.chunkMarkdown(markdown.text, issueConfig, url, markdown.marks);
+            setDocFields(chunks, { ...describeGithubIssue(issue), doc_last_activity_at: markdown.lastMessageAt() });
             logger.info(`Issue #${issueNumber}: Created ${chunks.length} chunks`);
 
             // Embed every chunk in batches BEFORE touching stored data, so an
@@ -608,17 +645,23 @@ export class Doc2Vec {
             await processIssue(issues[i]);
         }
 
-        // A chunk that failed to store is silent data loss, so refuse to advance
-        // the last-run date: the next run reprocesses this window instead of
-        // treating the gap as synced. Everything that did store is kept.
+        // Update the last run date in the database after processing all issues.
+        // A chunk that failed to store is silent data loss, so then refuse to
+        // advance it: the next run reprocesses this window instead of treating
+        // the gap as synced. Everything that did store is kept.
+        if (failedChunks === 0) {
+            await DatabaseManager.updateLastRunDate(dbConnection, repo, logger, this.embeddingDimension, syncStartDate);
+        }
+
+        // After the last-run date, so that a long backfill cannot cost the sync's progress
+        await this.backfillOnce(`github_${repo}`, dbConnection, logger, lastRunDate === defaultRunDate && failedChunks === 0, (progress) =>
+            this.backfillGithubDocFields(repo, defaultRunDate, walkIssues, progress, dbConnection, logger));
+
         if (failedChunks > 0) {
             throw new Error(
                 `${failedChunks} chunk(s) failed to store for ${repo}; not advancing the last-run date so the next run retries them`
             );
         }
-
-        // Update the last run date in the database after processing all issues
-        await DatabaseManager.updateLastRunDate(dbConnection, repo, logger, this.embeddingDimension, syncStartDate);
 
         logger.info(`Successfully processed ${issues.length} issues`);
     }
@@ -724,22 +767,35 @@ export class Doc2Vec {
         const recordFinalUrls = useMarkdownStore
             && this.markdownStore!.storesFinalUrl
             && (await DatabaseManager.getMetadataValue(dbConnection, finalUrlKey, undefined, logger)) !== 'true';
-        const forceFullSync = syncCompleteValue !== 'true' || repairPointIds || recordFinalUrls;
+        // Pages stored before doc2vec wrote document fields get them in one pass
+        // over every page: only the page itself states its dates. Turning
+        // use_sitemap_lastmod on or off changes the dates, so it needs one too.
+        const docFieldsKey = `doc_fields:${urlPrefix}`;
+        const docFieldsValue = config.use_sitemap_lastmod ? 'true+sitemap_lastmod' : 'true';
+        const recordDocFields = (await DatabaseManager.getMetadataValue(dbConnection, docFieldsKey, undefined, logger)) !== docFieldsValue;
+        const forceFullSync = syncCompleteValue !== 'true' || repairPointIds || recordFinalUrls || recordDocFields;
         if (forceFullSync && syncCompleteValue === 'true' && repairPointIds) {
             logger.info('Processing all pages once to restore chunks shared between pages (per-page Qdrant point ids); unchanged pages are not re-embedded');
+        } else if (forceFullSync && syncCompleteValue === 'true' && recordDocFields) {
+            logger.info('Processing all pages once to record their title and dates; unchanged pages are not re-embedded');
         } else if (forceFullSync && syncCompleteValue === 'true') {
             logger.info('Processing all pages once to record each page\'s redirect target in the markdown store; unchanged pages are not re-embedded');
         } else if (forceFullSync) {
             logger.info('Full sync has not yet completed for this source — forcing processing of all pages (bypassing lastmod/ETag skip)');
         }
 
-        const crawlResult = await this.contentProcessor.crawlWebsite(config.url, config, async (url, content, finalUrl) => {
+        const crawlResult = await this.contentProcessor.crawlWebsite(config.url, config, async (url, content, finalUrl, page) => {
             visitedUrls.add(url);
 
             logger.info(`Processing content from ${url} (${content.length} chars markdown)`);
             try {
                 const chunks = await this.contentProcessor.chunkMarkdown(content, config, url);
                 logger.info(`Created ${chunks.length} chunks`);
+                setDocFields(chunks, withDocumentTime({
+                    ...page,
+                    doc_kind: 'page',
+                    doc_title: titleFromMarkdown(content) ?? page?.doc_title,
+                }));
 
                 for (const chunk of chunks) {
                     validChunkIds.add(chunk.metadata.chunk_id);
@@ -819,6 +875,9 @@ export class Doc2Vec {
                 }
                 if (recordFinalUrls) {
                     await DatabaseManager.setMetadataValue(dbConnection, finalUrlKey, 'true', logger, this.embeddingDimension);
+                }
+                if (recordDocFields) {
+                    await DatabaseManager.setMetadataValue(dbConnection, docFieldsKey, docFieldsValue, logger, this.embeddingDimension);
                 }
                 logger.info('Full sync completed successfully — subsequent runs will use normal caching');
             }
@@ -921,6 +980,13 @@ export class Doc2Vec {
                     
                     const chunks = await this.contentProcessor.chunkMarkdown(content, config, fileUrl);
                     logger.info(`Created ${chunks.length} chunks`);
+                    const isHtml = ['.html', '.htm'].includes(path.extname(filePath).toLowerCase());
+                    setDocFields(chunks, this.describeFile(
+                        path.relative(config.path, filePath).replace(/\\/g, '/'),
+                        content,
+                        config.front_matter_dates,
+                        isHtml ? fs.readFileSync(filePath, { encoding: config.encoding || 'utf8' }) : undefined
+                    ));
 
                     for (const chunk of chunks) {
                         validChunkIds.add(chunk.metadata.chunk_id);
@@ -980,7 +1046,15 @@ export class Doc2Vec {
         if (repairPointIds && lastSyncValue && lastSyncValue !== '0') {
             logger.info('Processing all objects once to restore chunks shared between files (per-page Qdrant point ids)');
         }
-        const lastSyncTimestamp = repairPointIds ? 0 : parseInt(lastSyncValue || '0', 10);
+        // The same for the document fields. The settings that choose the dates are
+        // part of the value: changing them needs a new pass.
+        const docFieldsKey = `doc_fields:s3_${bucketKey}`;
+        const docFieldsValue = JSON.stringify([config.use_last_modified === true, config.front_matter_dates ?? null]);
+        const recordDocFields = (await DatabaseManager.getMetadataValue(dbConnection, docFieldsKey, undefined, logger)) !== docFieldsValue;
+        if (recordDocFields && lastSyncValue && lastSyncValue !== '0') {
+            logger.info('Processing all objects once to record their title and dates; unchanged objects are not re-embedded');
+        }
+        const lastSyncTimestamp = repairPointIds || recordDocFields ? 0 : parseInt(lastSyncValue || '0', 10);
 
         const includeExtensions = config.include_extensions || ['.md', '.txt', '.html', '.htm', '.pdf', '.doc', '.docx'];
         const excludeExtensions = config.exclude_extensions || [];
@@ -1050,6 +1124,7 @@ export class Doc2Vec {
 
                 const extension = path.extname(obj.key).toLowerCase();
                 let content: string;
+                let html: string | undefined;
 
                 const binaryExtensions = ['.pdf', '.doc', '.docx'];
                 if (binaryExtensions.includes(extension)) {
@@ -1068,6 +1143,7 @@ export class Doc2Vec {
                 } else if (extension === '.html' || extension === '.htm') {
                     // HTML files: write to temp, convert via contentProcessor
                     const bodyString = await getResponse.Body!.transformToString(encoding);
+                    html = bodyString;
                     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 's3-doc2vec-'));
                     const tempFilePath = path.join(tempDir, path.basename(obj.key));
                     try {
@@ -1112,6 +1188,13 @@ export class Doc2Vec {
 
                 const chunks = await this.contentProcessor.chunkMarkdown(content, resolvedConfig, fileUrl);
                 logger.info(`Created ${chunks.length} chunks for ${obj.key}`);
+                setDocFields(chunks, this.describeFile(
+                    obj.key,
+                    content,
+                    config.front_matter_dates,
+                    html,
+                    config.use_last_modified ? obj.lastModified?.toISOString() : undefined
+                ));
 
                 await this.processChunksForUrl(chunks, fileUrl, dbConnection, logger);
                 processedCount++;
@@ -1164,6 +1247,9 @@ export class Doc2Vec {
         await DatabaseManager.setMetadataValue(dbConnection, lastSyncKey, `${syncStartTimestamp}`, logger, this.embeddingDimension);
         if (repairPointIds) {
             await DatabaseManager.setMetadataValue(dbConnection, pointIdKey, 'true', logger, this.embeddingDimension);
+        }
+        if (recordDocFields) {
+            await DatabaseManager.setMetadataValue(dbConnection, docFieldsKey, docFieldsValue, logger, this.embeddingDimension);
         }
 
         logger.info(`Finished processing S3 bucket: ${config.bucket}`);
@@ -1269,6 +1355,12 @@ export class Doc2Vec {
             return;
         }
 
+        // Unchanged files are never read again, but all that a code chunk needs
+        // is its path, which is stored as its section
+        await this.backfillOnce(`code_${config.product_name}_${config.version}_${config.repo ?? path.resolve(basePath)}`, dbConnection, logger, false, () =>
+            this.backfillCodeDocFields(config, dbConnection, logger, (relativePath) =>
+                this.buildCodeFileUrl(path.join(basePath as string, relativePath), basePath as string, config, repoUrlPrefix)));
+
         logger.section('CODE SCANNING AND EMBEDDING');
 
         try {
@@ -1292,6 +1384,7 @@ export class Doc2Vec {
                             config.repo
                         );
                         logger.info(`Created ${chunks.length} chunks`);
+                        setDocFields(chunks, { doc_kind: 'code', doc_title: relativePath || filePath });
 
                         for (const chunk of chunks) {
                             validChunkIds.add(chunk.metadata.chunk_id);
@@ -1663,7 +1756,7 @@ export class Doc2Vec {
             }
         };
 
-        const generateMarkdownForTicket = (ticket: any, comments: any[]): string => {
+        const generateMarkdownForTicket = (ticket: any, comments: any[]): MessageText => {
             let md = `# Ticket #${ticket.id}: ${ticket.subject}\n\n`;
             md += `- **Status:** ${ticket.status}\n`;
             md += `- **Priority:** ${ticket.priority || 'None'}\n`;
@@ -1681,29 +1774,31 @@ export class Doc2Vec {
             const description = ticket.description || '';
             const cleanDescription = description || '_No description._';
             md += `\n## Description\n\n${cleanDescription}\n\n`;
+
+            const text = new MessageText().startMessage(toIsoUtc(ticket.created_at)).append(md);
             
             if (comments && comments.length > 0) {
-                md += `## Comments\n\n`;
-                for (const comment of comments) {
-                    // Skip non-public comments unless internal comments are explicitly enabled
-                    if (!comment.public && !config.include_internal_comments) {
-                        continue;
-                    }
-
+                // Skip non-public comments unless internal comments are explicitly enabled
+                const visibleComments = comments.filter(comment => comment.public || config.include_internal_comments);
+                // The section heading belongs to no message (see generateMarkdownForIssue)
+                if (visibleComments.length > 0) text.startMessage(undefined);
+                text.append(`## Comments\n\n`);
+                for (const comment of visibleComments) {
                     const visibility = comment.public ? '' : ' (internal)';
-                    md += `### ${comment.author_id} - ${new Date(comment.created_at).toDateString()}${visibility}\n\n`;
+                    text.startMessage(toIsoUtc(comment.created_at))
+                        .append(`### ${comment.author_id} - ${new Date(comment.created_at).toDateString()}${visibility}\n\n`);
 
                     // Handle comment body
                     const rawBody = comment.plain_body || comment.html_body || comment.body || '';
                     const commentBody = rawBody.replace(/&nbsp;/g, " ") || '_No content._';
 
-                    md += `${commentBody}\n\n---\n\n`;
+                    text.append(`${commentBody}\n\n---\n\n`);
                 }
             } else {
-                md += `## Comments\n\n_No comments._\n`;
+                text.append(`## Comments\n\n_No comments._\n`);
             }
 
-            return md;
+            return text;
         };
 
         const processTicket = async (ticket: any): Promise<void> => {
@@ -1762,7 +1857,8 @@ export class Doc2Vec {
                 max_size: config.max_size || Infinity
             };
 
-            const chunks = await this.contentProcessor.chunkMarkdown(markdown, ticketConfig, url);
+            const chunks = await this.contentProcessor.chunkMarkdown(markdown.text, ticketConfig, url, markdown.marks);
+            setDocFields(chunks, { ...describeZendeskTicket(ticket), doc_last_activity_at: markdown.lastMessageAt() });
             logger.info(`Ticket #${ticketId}: Created ${chunks.length} chunks`);
 
             // Use processChunksForUrl which performs a URL-level diff:
@@ -1863,6 +1959,10 @@ export class Doc2Vec {
                 `Successfully processed: ${totalTickets}.`
             );
         }
+
+        const ticketUrlPrefix = `https://${config.zendesk_subdomain}.zendesk.com/agent/tickets/`;
+        await this.backfillOnce(`zendesk_tickets_${config.zendesk_subdomain}`, dbConnection, logger, false, () =>
+            this.backfillConversationsFromText('zendesk', ticketUrlPrefix, dbConnection, logger));
     }
 
     private async fetchAndProcessZendeskArticles(config: ZendeskSourceConfig, dbConnection: DatabaseConnection, logger: Logger, auth: ZendeskAuth = new ZendeskAuth(config, logger)): Promise<void> {
@@ -1938,9 +2038,12 @@ export class Doc2Vec {
             return md;
         };
 
+        const articleUrl = (article: any): string =>
+            article.html_url || `https://${config.zendesk_subdomain}.zendesk.com/hc/articles/${article.id}`;
+
         const processArticle = async (article: any): Promise<void> => {
             const articleId = article.id;
-            const url = article.html_url || `https://${config.zendesk_subdomain}.zendesk.com/hc/articles/${articleId}`;
+            const url = articleUrl(article);
             
             logger.info(`Processing article #${articleId}: ${article.title}`);
             
@@ -1956,12 +2059,16 @@ export class Doc2Vec {
             
             const chunks = await this.contentProcessor.chunkMarkdown(markdown, articleConfig, url);
             logger.info(`Article #${articleId}: Created ${chunks.length} chunks`);
+            setDocFields(chunks, describeZendeskArticle(article));
 
             await this.processChunksForUrl(chunks, url, dbConnection, logger);
         };
 
         logger.info(`Fetching Zendesk help center articles updated since ${startDate}`);
         
+        // The listing has every article. The ones before the start date are not
+        // processed, but an earlier configuration can have stored them.
+        const olderArticles = new Map<string, DocFields>();
         let nextPage = `${baseUrl}/articles.json`;
         let totalArticles = 0;
         let processedArticles = 0;
@@ -1981,6 +2088,7 @@ export class Doc2Vec {
                     await processArticle(article);
                     processedArticles++;
                 } else {
+                    olderArticles.set(articleUrl(article), describeZendeskArticle(article));
                     logger.debug(`Skipping article #${article.id} (updated ${article.updated_at}, before ${startDate})`);
                 }
             }
@@ -1995,13 +2103,222 @@ export class Doc2Vec {
         }
         
         logger.info(`Successfully processed ${processedArticles} of ${totalArticles} articles (filtered by date >= ${startDate})`);
+
+        await this.backfillOnce(`zendesk_articles_${config.zendesk_subdomain}`, dbConnection, logger, false, async () => {
+            const urls = [...olderArticles.keys()];
+            for (let i = 0; i < urls.length; i += Doc2Vec.BACKFILL_DOCUMENTS) {
+                const stored = await DatabaseManager.getStoredChunks(dbConnection, urls.slice(i, i + Doc2Vec.BACKFILL_DOCUMENTS), false);
+                await DatabaseManager.writeDocFields(dbConnection, [...stored].flatMap(([url, chunks]) =>
+                    chunks.map((chunk) => ({ chunk, fields: olderArticles.get(url) ?? chunk.fields }))));
+            }
+            return true;
+        });
+    }
+
+    /** Title, kind and dates of a file. A date comes from the file itself, or from `fallbackDate`. */
+    private describeFile(
+        name: string,
+        content: string,
+        dateKeys: FrontMatterDateKeys | undefined,
+        html?: string,
+        fallbackDate?: string
+    ): DocFields {
+        const stated = html !== undefined
+            ? describeHtmlPage(new JSDOM(html).window.document)
+            : describeTextFile(content, dateKeys);
+        return withDocumentTime({
+            doc_kind: 'file',
+            doc_title: (html !== undefined ? titleFromMarkdown(content) : undefined) ?? stated.doc_title ?? name,
+            doc_created_at: stated.doc_created_at,
+            doc_updated_at: stated.doc_updated_at ?? toIsoUtc(fallbackDate),
+        });
+    }
+
+    // ─── Backfill of the document fields ────────────────────────────────────
+    //
+    // Chunks stored by a version without document fields get them once per
+    // source, without new embeddings. Websites, S3 and local directories do this
+    // through their normal processing (see processChunksForUrl). The sources
+    // below only visit what changed since the last run, so they need a pass of
+    // their own.
+
+    private static readonly BACKFILL_DOCUMENTS = 100;
+
+    /**
+     * Runs a backfill until it has completed one time. Best-effort: a backfill
+     * that stops early never fails the sync, and the next sync continues it.
+     *
+     * @param nothingStoredBefore the sync has just written every document itself
+     * @param run gets the saved progress and a function to save it, and returns
+     *            whether the backfill is complete
+     */
+    private async backfillOnce(
+        source: string,
+        dbConnection: DatabaseConnection,
+        logger: Logger,
+        nothingStoredBefore: boolean,
+        run: (progress: { value: string | undefined; save: (value: string) => Promise<void> }) => Promise<boolean>
+    ): Promise<void> {
+        const key = `doc_fields:${source}`;
+        const save = (value: string) => DatabaseManager.setMetadataValue(dbConnection, key, value, logger, this.embeddingDimension);
+        const value = await DatabaseManager.getMetadataValue(dbConnection, key, undefined, logger);
+        if (value === 'true') return;
+        if (nothingStoredBefore) {
+            await save('true');
+            return;
+        }
+        const startTime = Date.now();
+        try {
+            if (await run({ value, save })) {
+                await save('true');
+                logger.info(`Document field backfill of ${source} is complete (${Math.round((Date.now() - startTime) / 1000)}s)`);
+            }
+        } catch (error) {
+            logger.warn(`Document field backfill of ${source} stopped early; it resumes on the next sync:`, error);
+        }
+    }
+
+    /**
+     * Title, kind, state and dates come from the issue list (100 per request);
+     * the stored text is wrong or silent about them. The times of the comments
+     * come from the stored text, because fetching every comment again costs a
+     * request per issue.
+     */
+    private async backfillGithubDocFields(
+        repo: string,
+        startDate: string,
+        walkIssues: (since: string, onPage: (issues: any[], headers: any) => Promise<boolean>) => Promise<{ issues: number; stopped: boolean }>,
+        progress: { value: string | undefined; save: (value: string) => Promise<void> },
+        dbConnection: DatabaseConnection,
+        logger: Logger
+    ): Promise<boolean> {
+        const urlPrefix = `https://github.com/${repo}/issues/`;
+        const since = progress.value ?? startDate;
+        logger.info(`Adding document fields to the stored chunks of ${repo}: reading the issue list since ${since}, no new embeddings`);
+
+        let documents = 0;
+        let written = 0;
+        let incomplete = 0;
+        const { stopped } = await walkIssues(since, async (issues, headers) => {
+            const byUrl = new Map(issues.map((issue) => [`${urlPrefix}${issue.number}`, issue]));
+            const stored = await DatabaseManager.getStoredChunks(dbConnection, [...byUrl.keys()]);
+            const result = await this.writeConversationFields('github', stored, dbConnection, (url) => {
+                const issue = byUrl.get(url);
+                return { known: describeGithubIssue(issue), hasComments: issue.comments !== 0 };
+            });
+            documents += stored.size;
+            written += result.written;
+            incomplete += result.incomplete;
+
+            // The list is sorted by updated_at, so this is where to continue
+            const reached = issues[issues.length - 1]?.updated_at;
+            if (reached) await progress.save(reached);
+            logger.info(`Document field backfill of ${repo}: ${documents} documents read, ${written} chunks updated, reached ${reached ?? 'the end'}`);
+
+            // Leave a tenth of the quota to the user's other work
+            const remaining = Number(headers['x-ratelimit-remaining'] ?? NaN);
+            const limit = Number(headers['x-ratelimit-limit'] ?? NaN);
+            if (remaining < limit / 10) {
+                logger.warn(`Document field backfill of ${repo} pauses: ${remaining} of ${limit} GitHub requests left. It resumes on the next sync`);
+                return false;
+            }
+            return true;
+        });
+        if (stopped) return false;
+        if (incomplete > 0) {
+            logger.warn(`${incomplete} document(s) of ${repo} have missing chunks; their chunks got only the fields that are certain`);
+        }
+
+        // Issues that the list no longer has (deleted, moved, or before start_date)
+        return this.backfillConversationsFromText('github', urlPrefix, dbConnection, logger);
+    }
+
+    /** Fills the documents that still have no fields from their stored text alone. */
+    private async backfillConversationsFromText(
+        source: 'github' | 'zendesk',
+        urlPrefix: string,
+        dbConnection: DatabaseConnection,
+        logger: Logger
+    ): Promise<boolean> {
+        const urls = new Set<string>();
+        for await (const chunks of DatabaseManager.chunksWithoutDocKind(dbConnection, { urlPrefix })) {
+            for (const chunk of chunks) urls.add(chunk.url);
+        }
+        if (urls.size === 0) return true;
+
+        logger.info(`Adding document fields to ${urls.size} stored document(s) under ${urlPrefix} from their stored text, no new embeddings`);
+        const all = [...urls];
+        let written = 0;
+        let incomplete = 0;
+        for (let i = 0; i < all.length; i += Doc2Vec.BACKFILL_DOCUMENTS) {
+            const stored = await DatabaseManager.getStoredChunks(dbConnection, all.slice(i, i + Doc2Vec.BACKFILL_DOCUMENTS));
+            const result = await this.writeConversationFields(source, stored, dbConnection, () => ({
+                known: source === 'zendesk' ? { doc_kind: 'ticket' } : {},
+                hasComments: true,
+            }));
+            written += result.written;
+            incomplete += result.incomplete;
+            const done = Math.min(i + Doc2Vec.BACKFILL_DOCUMENTS, all.length);
+            if (done === all.length || (i / Doc2Vec.BACKFILL_DOCUMENTS) % 10 === 9) {
+                logger.info(`Document field backfill of ${urlPrefix}: ${done}/${all.length} documents, ${written} chunks updated`);
+            }
+        }
+        if (incomplete > 0) {
+            logger.warn(`${incomplete} document(s) under ${urlPrefix} have missing chunks; their chunks got only the fields that are certain`);
+        }
+        return true;
+    }
+
+    private async writeConversationFields(
+        source: 'github' | 'zendesk',
+        documents: Map<string, StoredChunk[]>,
+        dbConnection: DatabaseConnection,
+        describe: (url: string) => { known: DocFields; hasComments: boolean }
+    ): Promise<{ written: number; incomplete: number }> {
+        let incomplete = 0;
+        const changes: Array<{ chunk: StoredChunk; fields: DocFields }> = [];
+        for (const [url, chunks] of documents) {
+            const { known, hasComments } = describe(url);
+            const { fields, complete } = describeStoredConversation(chunks, source, known, hasComments);
+            if (!complete) incomplete++;
+            for (const chunk of chunks) {
+                // Fields that are already stored came from the API with the full
+                // time, so the day that the text gives must not replace them
+                changes.push({ chunk, fields: { ...fields.get(chunk.id), ...chunk.fields, ...known } });
+            }
+        }
+        return { written: await DatabaseManager.writeDocFields(dbConnection, changes), incomplete };
+    }
+
+    private async backfillCodeDocFields(
+        config: CodeSourceConfig,
+        dbConnection: DatabaseConnection,
+        logger: Logger,
+        fileUrl: (relativePath: string) => string
+    ): Promise<boolean> {
+        let written = 0;
+        const source = { product_name: config.product_name, version: config.version };
+        for await (const chunks of DatabaseManager.chunksWithoutDocKind(dbConnection, source)) {
+            written += await DatabaseManager.writeDocFields(dbConnection, chunks
+                // Another source can share the product and version; only a file
+                // of this one has the URL that its path gives
+                .filter((chunk) => chunk.section && fileUrl(chunk.section) === chunk.url)
+                .map((chunk) => ({
+                    chunk: { id: chunk.id, fields: {} },
+                    fields: { doc_kind: 'code' as const, doc_title: chunk.section },
+                })));
+        }
+        if (written > 0) logger.info(`Added document fields to ${written} stored code chunks, no new embeddings`);
+        return true;
     }
 
     /**
      * Process chunks for a given URL with change detection.
      * 
      * Compares the new chunk hashes against existing hashes stored in the DB.
-     * - If all hashes match (same content, same count): skip entirely (no embedding, no DB writes).
+     * - If all hashes match (same content, same count): no embedding. Only the document
+     *   fields (state, dates, title) are compared, and written where they differ: they can
+     *   change while the text does not, and chunks of an older version lack them.
      * - If any hash differs: delete all existing chunks for this URL and re-embed/insert all new chunks.
      * 
      * This ensures chunk_index and total_chunks are always consistent, and no orphaned
@@ -2034,7 +2351,14 @@ export class Doc2Vec {
             newHashesSorted.every((h, i) => h === existingHashesSorted[i]);
 
         if (unchanged) {
-            logger.info(`Skipping unchanged URL (${chunks.length} chunks): ${url}`);
+            const updated = await DatabaseManager.updateDocFields(
+                dbConnection,
+                url,
+                chunks.map((chunk, i) => ({ chunk, hash: newHashes[i] }))
+            );
+            logger.info(updated > 0
+                ? `Updated only the document fields of ${updated}/${chunks.length} chunks, text unchanged: ${url}`
+                : `Skipping unchanged URL (${chunks.length} chunks): ${url}`);
             this.counters.items_unchanged++;
             return 0;
         }

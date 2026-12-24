@@ -2,7 +2,7 @@ import { FormEvent, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 import { api, ApiError, ChunkLookupResult, ChunkRecord, SourceRunCounters } from '../api';
-import { formatDuration, formatTime } from '../lib/format';
+import { formatDay, formatDuration, formatTime } from '../lib/format';
 import RunStatusBadge from '../components/RunStatusBadge';
 
 // Singularize the item kind for per-source stat labels ("New pages" → kind "pages")
@@ -73,6 +73,22 @@ function SortableHeader({
   );
 }
 
+/** What the chunk's document is and when it was written; only what is known. */
+function documentDetails(chunk: ChunkRecord): Array<[string, string]> {
+  const state = [chunk.doc_state, chunk.doc_state_reason && `(${chunk.doc_state_reason})`].filter(Boolean).join(' ');
+  const details: Array<[string, string | undefined]> = [
+    ['Document', chunk.doc_title],
+    ['Kind', chunk.doc_kind],
+    ['State', state],
+    ['Content updated', chunk.content_updated_at && formatDay(chunk.content_updated_at)],
+    ['Document created', chunk.doc_created_at && formatDay(chunk.doc_created_at)],
+    ['Document updated', chunk.doc_updated_at && formatDay(chunk.doc_updated_at)],
+    ['Last activity', chunk.doc_last_activity_at && formatDay(chunk.doc_last_activity_at)],
+    ['Closed', chunk.doc_closed_at && formatDay(chunk.doc_closed_at)],
+  ];
+  return details.filter((detail): detail is [string, string] => !!detail[1]);
+}
+
 function ChunkRow({ chunk }: { chunk: ChunkRecord }) {
   const [open, setOpen] = useState(false);
   return (
@@ -109,9 +125,15 @@ function ChunkRow({ chunk }: { chunk: ChunkRecord }) {
                   <dd className="mt-0.5 font-mono text-ink-secondary">{chunk.hash}</dd>
                 </div>
               )}
+              {documentDetails(chunk).map(([label, value]) => (
+                <div key={label}>
+                  <dt className="uppercase tracking-wide text-ink-muted">{label}</dt>
+                  <dd className="mt-0.5 text-ink-secondary">{value}</dd>
+                </div>
+              ))}
               {chunk.created_at && (
                 <div>
-                  <dt className="uppercase tracking-wide text-ink-muted">Created / Updated</dt>
+                  <dt className="uppercase tracking-wide text-ink-muted">Indexed</dt>
                   <dd className="mt-0.5 text-ink-secondary">{formatTime(chunk.created_at)}</dd>
                 </div>
               )}

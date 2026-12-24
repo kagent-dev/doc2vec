@@ -82,6 +82,16 @@ export interface ChunkRecord {
   hash: string | null;
   created_at: string | null;
   content: string;
+  // Present only when the chunk has them
+  doc_title?: string;
+  doc_kind?: string;
+  doc_state?: string;
+  doc_state_reason?: string;
+  doc_created_at?: string;
+  doc_updated_at?: string;
+  doc_last_activity_at?: string;
+  doc_closed_at?: string;
+  content_updated_at?: string;
 }
 
 export interface ChunkLookupResult {

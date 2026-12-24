@@ -27,6 +27,13 @@ export interface LocalDirectorySourceConfig extends BaseSourceConfig {
     recursive?: boolean;           // Whether to traverse subdirectories
     encoding?: BufferEncoding;     // File encoding (default: 'utf8')
     url_rewrite_prefix?: string;   // Optional URL prefix to rewrite file:// URLs (e.g., 'https://mydomain.com')
+    front_matter_dates?: FrontMatterDateKeys; // Front matter keys that hold the document dates (default: common names)
+}
+
+/** Front matter keys to read a date from, first match wins. A list replaces the default names for that date. */
+export interface FrontMatterDateKeys {
+    created?: string[];
+    updated?: string[];
 }
 
 // Configuration specific to website sources
@@ -36,6 +43,7 @@ export interface WebsiteSourceConfig extends BaseSourceConfig {
     sitemap_url?: string; // Optional sitemap URL to extract additional URLs to crawl
     markdown_store?: boolean; // Enable storing generated markdown in Postgres (default: false)
     render_mode?: 'auto' | 'http' | 'browser'; // How to fetch HTML pages: 'auto' (default: HTTP first with browser fallback), 'http', or 'browser'
+    use_sitemap_lastmod?: boolean; // Use the sitemap's <lastmod> as doc_updated_at when the page states no date (default: false, because many sites write the build time there)
 }
 
 // Configuration specific to GitHub repo sources
@@ -93,6 +101,8 @@ export interface S3SourceConfig extends BaseSourceConfig {
     exclude_extensions?: string[]; // File extensions to exclude
     encoding?: BufferEncoding;     // Text file encoding (default: 'utf8')
     url_rewrite_prefix?: string;   // Optional URL prefix to rewrite s3:// URLs
+    front_matter_dates?: FrontMatterDateKeys; // Front matter keys that hold the document dates (default: common names)
+    use_last_modified?: boolean;   // Use the object's LastModified as doc_updated_at when the file states no date (default: false, because it is the upload time)
 }
 
 // Union type for all possible source configurations
@@ -152,6 +162,42 @@ export interface Config {
     markdown_store?: MarkdownStoreConfig;  // Optional Postgres markdown store
 }
 
+/**
+ * What doc2vec knows about the document a chunk comes from, and about the time
+ * of the chunk itself. Every field is optional: a value that is not known is
+ * left out. Times are ISO 8601 in UTC. `created_at` (written by the database
+ * layer) is a different thing: the time of indexing.
+ */
+export interface DocFields {
+    doc_title?: string;
+    doc_kind?: 'issue' | 'pull_request' | 'ticket' | 'article' | 'page' | 'file' | 'code';
+    doc_state?: string;             // GitHub: open, closed, merged. Zendesk: the ticket status
+    doc_state_reason?: string;      // GitHub: completed, not_planned, duplicate, reopened
+    doc_created_at?: string;
+    doc_updated_at?: string;        // The platform's own value; labels and bots move it too
+    doc_last_activity_at?: string;  // Last stored comment, else the last change, else the creation
+    doc_closed_at?: string;         // Closed or merged
+    content_updated_at?: string;    // When the newest text in this chunk was written at the source
+}
+
+/** The message that starts on this line (0-based) of a markdown text, and when it was written. Text without `at` has no say in the time of a chunk. */
+export interface MessageMark {
+    line: number;
+    at?: string;
+}
+
+/** A chunk read back from the database. */
+export interface StoredChunk {
+    id: string | number;   // Qdrant: the point id. SQLite: the rowid
+    url: string;
+    hash: string;
+    chunk_index: number | null;
+    total_chunks: number | null;
+    heading_hierarchy: string[];
+    content: string;
+    fields: DocFields;
+}
+
 export interface DocumentChunk {
     content: string;
     metadata: {
@@ -166,7 +212,7 @@ export interface DocumentChunk {
         hash?: string;
         chunk_index: number;   // Position of this chunk within the page (0-based)
         total_chunks: number;  // Total number of chunks for this page, allows knowing if more chunks exist
-    };
+    } & DocFields;
 }
 
 export interface BrokenLink {

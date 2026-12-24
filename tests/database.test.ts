@@ -1889,9 +1889,14 @@ describe('Qdrant aliases', () => {
             };
 
             const created = await DatabaseManager.ensurePayloadIndexesQdrant(client as any, 'docs', testLogger);
-            expect(created).toBe(4); // product_name, version, repo, branch
-            const fields = client.createPayloadIndex.mock.calls.map(c => c[1].field_name);
-            expect(fields).toEqual(['product_name', 'version', 'repo', 'branch']);
+            expect(created).toBe(9);
+            const fields = Object.fromEntries(client.createPayloadIndex.mock.calls.map(c => [c[1].field_name, c[1].field_schema]));
+            expect(fields).toEqual({
+                product_name: 'keyword', version: 'keyword', repo: 'keyword', branch: 'keyword',
+                doc_kind: 'keyword', doc_state: 'keyword',
+                content_updated_at: 'datetime',
+                doc_created_at: 'datetime', doc_last_activity_at: 'datetime',
+            });
         });
 
         it('is best-effort when createPayloadIndex fails', async () => {

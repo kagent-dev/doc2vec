@@ -1,4 +1,30 @@
-export interface QueryResult {
+// Must match what doc2vec writes (DOC_FIELD_NAMES in doc-metadata.ts)
+export const DOC_FIELD_NAMES = [
+    'doc_title',
+    'doc_kind',
+    'doc_state',
+    'doc_state_reason',
+    'doc_created_at',
+    'doc_updated_at',
+    'doc_last_activity_at',
+    'doc_closed_at',
+    'content_updated_at',
+] as const;
+
+// What the document is and when it was written. Each is absent when doc2vec
+// does not know it, or when the chunk was stored before doc2vec wrote them.
+export type DocFields = Partial<Record<(typeof DOC_FIELD_NAMES)[number], string>>;
+
+export function pickDocFields(source: Record<string, unknown> | undefined): DocFields {
+    const fields: DocFields = {};
+    for (const name of DOC_FIELD_NAMES) {
+        const value = source?.[name];
+        if (typeof value === 'string' && value) fields[name] = value;
+    }
+    return fields;
+}
+
+export interface QueryResult extends DocFields {
     chunk_id: string;
     distance?: number;
     content: string;
@@ -218,7 +244,7 @@ type QueryResultOut = {
     section?: string;
     chunk_index?: number;
     total_chunks?: number;
-};
+} & DocFields;
 
 const toOutput = (qr: QueryResult): QueryResultOut => ({
     ...(typeof qr.distance === 'number' && { distance: qr.distance }),
@@ -228,7 +254,26 @@ const toOutput = (qr: QueryResult): QueryResultOut => ({
     ...(qr.section && { section: qr.section }),
     ...(typeof qr.chunk_index === 'number' && { chunk_index: qr.chunk_index }),
     ...(typeof qr.total_chunks === 'number' && { total_chunks: qr.total_chunks }),
+    ...pickDocFields(qr),
 });
+
+// Midnight means that only the day is known
+const formatTime = (iso: string): string => iso.replace(/T00:00:00(\.0+)?Z$/, '').replace(/\.\d+Z$/, 'Z');
+
+const formatDocFields = (r: DocFields): string[] => {
+    const state = [r.doc_state, r.doc_state_reason && `(${r.doc_state_reason})`].filter(Boolean).join(' ');
+    const lines: Array<[string, string | undefined]> = [
+        ['Title', r.doc_title],
+        ['Kind', r.doc_kind],
+        ['State', state],
+        ['Content updated', r.content_updated_at && formatTime(r.content_updated_at)],
+        ['Document created', r.doc_created_at && formatTime(r.doc_created_at)],
+        ['Document updated', r.doc_updated_at && formatTime(r.doc_updated_at)],
+        ['Last activity', r.doc_last_activity_at && formatTime(r.doc_last_activity_at)],
+        ['Closed', r.doc_closed_at && formatTime(r.doc_closed_at)],
+    ];
+    return lines.filter(([, value]) => value).map(([label, value]) => `  ${label}: ${value}`);
+};
 
 const formatResult = (r: QueryResultOut, index: number): string =>
     [
@@ -240,6 +285,7 @@ const formatResult = (r: QueryResultOut, index: number): string =>
         typeof r.chunk_index === 'number' && typeof r.total_chunks === 'number' && r.total_chunks > 0
             ? `  Chunk: ${r.chunk_index + 1} of ${r.total_chunks}`
             : null,
+        ...formatDocFields(r),
         '---',
     ].filter((line) => line !== null).join('\n');
 
@@ -512,6 +558,7 @@ export function createQueryHandlers(deps: {
                     `  Content: ${r.content}`,
                     r.section ? `  Section: ${r.section}` : null,
                     r.url ? `  URL: ${r.url}` : null,
+                    ...formatDocFields(r),
                     '---',
                 ].filter((line) => line !== null).join('\n')
             ).join('\n');
@@ -560,6 +607,16 @@ export function createSqliteDbProvider(deps: {
 
         const dbPath = path.join(dbDir, `${productName}.db`);
         return { dbPath, dbLabel: `${productName}.db` };
+    };
+
+    // The document fields live in a companion table, which databases written by
+    // older versions of doc2vec do not have. They are read by position after the
+    // search (two documents can share a chunk id, but not their dates), so the search itself is the same for every database.
+    const withDocFields = (db: SqliteDatabase, rows: QueryResult[]): QueryResult[] => {
+        const hasTable = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vec_chunk_doc_fields'`).all().length > 0;
+        if (!hasTable) return rows;
+        const fields = db.prepare(`SELECT * FROM vec_chunk_doc_fields WHERE url = ? AND chunk_index = ? AND chunk_id = ?`);
+        return rows.map((row) => ({ ...row, ...pickDocFields(fields.all(row.url, row.chunk_index ?? null, row.chunk_id)[0]) }));
     };
 
     const queryCollection: QueryCollection = async (
@@ -612,7 +669,7 @@ export function createSqliteDbProvider(deps: {
                 delete row.embedding;
             });
 
-            return rows as QueryResult[];
+            return withDocFields(db, rows as QueryResult[]);
         } catch (error) {
             console.error(`Error querying collection in ${dbPath}:`, error);
             throw new Error(`Database query failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -627,7 +684,8 @@ export function createSqliteDbProvider(deps: {
     // time a database is searched, so existing databases need no re-ingestion.
     // It is rebuilt when the file changes; the least recently used index is
     // dropped past keywordIndexCacheSize databases.
-    type KeywordIndex = { mtimeMs: number; db: SqliteDatabase; hasBranch: boolean; hasRepo: boolean };
+    const positionKey = (row: QueryResult): string => `${row.url}\u0000${row.chunk_index}`;
+    type KeywordIndex = { mtimeMs: number; db: SqliteDatabase; docFields: Map<string, DocFields>; hasBranch: boolean; hasRepo: boolean };
     const keywordIndexes = new Map<string, KeywordIndex>();
     const FULL_COLUMNS = ['chunk_id', 'content', 'url', 'section', 'heading_hierarchy', 'chunk_index', 'total_chunks', 'product_name', 'version', 'branch', 'repo'];
     const BASIC_COLUMNS = ['chunk_id', 'content', 'url', 'section', 'heading_hierarchy', 'product_name', 'version'];
@@ -646,6 +704,7 @@ export function createSqliteDbProvider(deps: {
         const source = new Database(dbPath);
         let rows: any[];
         let columns = FULL_COLUMNS;
+        let docFields: Map<string, DocFields>;
         try {
             sqliteVec.load(source);
             try {
@@ -655,6 +714,7 @@ export function createSqliteDbProvider(deps: {
                 columns = BASIC_COLUMNS;
                 rows = source.prepare(`SELECT ${BASIC_COLUMNS.join(', ')} FROM vec_items`).all();
             }
+            docFields = new Map(withDocFields(source, rows).map((row) => [positionKey(row), pickDocFields(row)]));
         } finally {
             source.close();
         }
@@ -666,7 +726,7 @@ export function createSqliteDbProvider(deps: {
             for (const row of rows) insert.run(...FULL_COLUMNS.map((c) => row[c] ?? null));
         })();
 
-        const entry = { mtimeMs, db: index, hasBranch: columns === FULL_COLUMNS, hasRepo: columns === FULL_COLUMNS };
+        const entry = { mtimeMs, db: index, docFields, hasBranch: columns === FULL_COLUMNS, hasRepo: columns === FULL_COLUMNS };
         keywordIndexes.set(dbPath, entry);
         while (keywordIndexes.size > keywordIndexCacheSize) {
             const [oldest, old] = keywordIndexes.entries().next().value as [string, KeywordIndex];
@@ -698,7 +758,8 @@ export function createSqliteDbProvider(deps: {
         if (filter.repo) { query += ` AND repo = ?`; params.push(filter.repo); }
         query += ` ORDER BY bm25(chunks) LIMIT ?`;
         params.push(topK);
-        return index.db.prepare(query).all(...params) as QueryResult[];
+        return (index.db.prepare(query).all(...params) as QueryResult[])
+            .map((row) => ({ ...row, ...index.docFields.get(positionKey(row)) }));
     };
 
     const getChunksForDocument: GetChunksForDocument = async (
@@ -759,7 +820,7 @@ export function createSqliteDbProvider(deps: {
             try {
                 stmt = db.prepare(query);
                 const rows = stmt.all(...params) as QueryResult[];
-                return rows;
+                return withDocFields(db, rows);
             } catch (error: any) {
                 const errorMessage = error?.message || String(error);
                 const errorStr = String(error);
@@ -891,6 +952,7 @@ export function createQdrantProvider(deps: { client: QdrantClientLike }) {
             heading_hierarchy: payload.heading_hierarchy,
             chunk_index: payload.chunk_index,
             total_chunks: payload.total_chunks,
+            ...pickDocFields(payload),
         };
     };
 

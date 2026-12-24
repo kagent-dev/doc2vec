@@ -9,13 +9,16 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Logger } from './logger';
 import { Utils } from './utils';
+import { describeHtmlPage, latest, toIsoUtc } from './doc-metadata';
 import {
     SourceConfig,
     WebsiteSourceConfig,
     LocalDirectorySourceConfig,
     CodeSourceConfig,
     DocumentChunk,
-    BrokenLink
+    BrokenLink,
+    DocFields,
+    MessageMark
 } from './types';
 import type { TokenChunker, Tokenizer } from '@chonkiejs/core';
 import { CodeChunker } from './code-chunker';
@@ -478,7 +481,7 @@ export class ContentProcessor {
     async crawlWebsite(
         baseUrl: string,
         sourceConfig: WebsiteSourceConfig,
-        processPageContent: (url: string, content: string, finalUrl?: string) => Promise<boolean>,
+        processPageContent: (url: string, content: string, finalUrl?: string, page?: DocFields) => Promise<boolean>,
         parentLogger: Logger,
         visitedUrls: Set<string>,
         options?: {
@@ -543,6 +546,10 @@ export class ContentProcessor {
         // Process sitemap if provided — extract URLs and lastmod dates
         // The lastmod map is used later in the crawl loop for change detection
         const sitemapLastmod = new Map<string, string>();
+        // With use_sitemap_lastmod: the pages whose own entry has a lastmod.
+        // One inherited from a parent URL is good enough to detect a change,
+        // but it is not the date of the page.
+        const sitemapDates = new Map<string, string>();
         if (sourceConfig.sitemap_url) {
             logger.section('SITEMAP PROCESSING');
             const sitemapData = await this.parseSitemap(sourceConfig.sitemap_url, logger);
@@ -558,6 +565,7 @@ export class ContentProcessor {
                     addReferrer(url, sourceConfig.sitemap_url);
                     if (lastmod) {
                         sitemapLastmod.set(url, lastmod);
+                        if (sourceConfig.use_sitemap_lastmod) sitemapDates.set(url, lastmod);
                         // Track as a potential parent for child URL inheritance
                         if (url.endsWith('/')) {
                             parentLastmods.push({ prefix: url, lastmod });
@@ -773,7 +781,9 @@ export class ContentProcessor {
                 // site generators like Hugo that stamp every page with the CI build time),
                 // still fall back to ETag if we previously stored one for this URL.
                 let shouldCheckEtag = !urlLastmod && !Utils.isPdfUrl(url) && !!etagStore && serverSupportsEtags;
-                if (!shouldCheckEtag && urlLastmod && lastmodChanged && !Utils.isPdfUrl(url) && etagStore && serverSupportsEtags) {
+                // Not when lastmod is the document date (use_sitemap_lastmod): an
+                // unchanged page still needs its new date.
+                if (!shouldCheckEtag && urlLastmod && lastmodChanged && !sitemapDates.has(url) && !Utils.isPdfUrl(url) && etagStore && serverSupportsEtags) {
                     const priorEtag = await etagStore.get(url);
                     shouldCheckEtag = !!priorEtag;
                 }
@@ -939,7 +949,7 @@ export class ContentProcessor {
                     // For PDFs, processPage handles them without Puppeteer.
                     let currentPage: Page | undefined;
                     let usedHttp = false;
-                    let result: { content: string | null, links: string[], finalUrl: string, etag?: string };
+                    let result: { content: string | null, links: string[], finalUrl: string, etag?: string, page?: DocFields };
                     const onHttpStatus = (reportedUrl: string, status: number) => {
                         if (status === 404) {
                             for (const source of sources) {
@@ -975,7 +985,9 @@ export class ContentProcessor {
 
                     let contentProcessedSuccessfully = false;
                     if (result.content !== null) {
-                        contentProcessedSuccessfully = await processPageContent(url, result.content, result.finalUrl || url);
+                        const pageFields: DocFields = { ...result.page };
+                        pageFields.doc_updated_at ??= toIsoUtc(sitemapDates.get(url));
+                        contentProcessedSuccessfully = await processPageContent(url, result.content, result.finalUrl || url, pageFields);
                         if (Utils.isPdfUrl(url)) {
                             pdfProcessedCount++;
                         } else {
@@ -1287,7 +1299,7 @@ export class ContentProcessor {
         sourceConfig: SourceConfig,
         onHttpStatus?: (url: string, status: number) => void,
         existingPage?: Page
-    ): Promise<{ content: string | null, links: string[], finalUrl: string, etag?: string }> {
+    ): Promise<{ content: string | null, links: string[], finalUrl: string, etag?: string, page?: DocFields }> {
         const logger = this.logger.child('page-processor');
         logger.debug(`Processing content from ${url}`);
 
@@ -1393,7 +1405,20 @@ export class ContentProcessor {
             }
 
             const markdown = this.extractMarkdownFromHtml(htmlContent, url, logger);
-            return { content: markdown, links, finalUrl, etag };
+
+            // The page's statements about itself sit in <head>, outside the
+            // content element. Best-effort: a page without them is still a page.
+            let pageFields: DocFields = {};
+            try {
+                const statements = await this.evaluateWithTimeout(page, () =>
+                    Array.from(document.querySelectorAll('head > title, meta, script[type="application/ld+json"]'))
+                        .map((element) => element.outerHTML)
+                        .join('\n'));
+                pageFields = describeHtmlPage(new JSDOM(statements).window.document);
+            } catch (error) {
+                logger.debug(`Could not read title and dates of ${url}: ${describeError(error)}`);
+            }
+            return { content: markdown, links, finalUrl, etag, page: pageFields };
         } catch (error) {
             const status = this.getHttpStatus(error);
             if (status !== undefined && status >= 400) {
@@ -1482,7 +1507,7 @@ export class ContentProcessor {
         url: string,
         sourceConfig: SourceConfig,
         onHttpStatus?: (url: string, status: number) => void
-    ): Promise<{ content: string | null; links: string[]; finalUrl: string; etag?: string; needsBrowser: boolean; fallbackReason?: string; httpError?: Error }> {
+    ): Promise<{ content: string | null; links: string[]; finalUrl: string; etag?: string; needsBrowser: boolean; fallbackReason?: string; httpError?: Error; page?: DocFields }> {
         const logger = this.logger.child('page-processor');
         logger.debug(`Fetching page over HTTP: ${url}`);
 
@@ -1607,6 +1632,7 @@ export class ContentProcessor {
                     fallbackReason: 'Readability extracted no content from raw HTML',
                 };
             }
+            const page = describeHtmlPage(fullDoc);
 
             if (hasScript && (spaShell || (markdown.trim().length < 40 && links.length === 0))) {
                 return {
@@ -1614,6 +1640,7 @@ export class ContentProcessor {
                     links,
                     finalUrl,
                     etag,
+                    page,
                     needsBrowser: true,
                     fallbackReason: spaShell
                         ? 'SPA shell detected in raw HTML'
@@ -1621,7 +1648,7 @@ export class ContentProcessor {
                 };
             }
 
-            return { content: markdown, links, finalUrl, etag, needsBrowser: false };
+            return { content: markdown, links, finalUrl, etag, page, needsBrowser: false };
         }
 
         return {
@@ -2690,7 +2717,13 @@ export class ContentProcessor {
         return documentChunks;
     }
 
-    async chunkMarkdown(markdown: string, sourceConfig: SourceConfig, url: string): Promise<DocumentChunk[]> {
+    /**
+     * Splits markdown into chunks. `messages` says on which line each message
+     * of a conversation starts and when it was written; every chunk then gets
+     * the time of its last message. It never changes the chunks
+     * themselves: text, hashes and order are the same with and without it.
+     */
+    async chunkMarkdown(markdown: string, sourceConfig: SourceConfig, url: string, messages: MessageMark[] = []): Promise<DocumentChunk[]> {
         const logger = this.logger.child('chunker');
         
         // --- Configuration (character-based, ~4 chars ≈ 1 token) ---
@@ -2705,6 +2738,22 @@ export class ContentProcessor {
         let headingHierarchy: string[] = [];
         let bufferHeadings: Array<{ level: number; text: string }> = []; // Track headings in current buffer
         let chunkCounter = 0; // Tracks chunk position within this page for ordering
+
+        // Messages in the current buffer, by the offset at which each starts.
+        // The first entry is the message that the buffer continues.
+        let bufferMessages: Array<{ offset: number; at?: string }> = [];
+        const messageByLine = new Map(messages.map((message) => [message.line, message]));
+
+        /**
+         * The time of the newest message that has text between two buffer offsets.
+         */
+        const messageTime = (start: number, end: number): Pick<DocFields, 'content_updated_at'> => {
+            const last = latest(...bufferMessages
+                .filter((message, i) =>
+                    buffer.slice(Math.max(message.offset, start), Math.min(bufferMessages[i + 1]?.offset ?? end, end)).trim() !== '')
+                .map(({ at }) => at));
+            return last ? { content_updated_at: last } : {};
+        };
     
         /**
          * Computes the topic hierarchy for merged content.
@@ -2738,7 +2787,7 @@ export class ContentProcessor {
         /**
          * Internal helper to create the final chunk object with injected context.
          */
-        const createDocumentChunk = (content: string, hierarchy: string[]): DocumentChunk => {
+        const createDocumentChunk = (content: string, hierarchy: string[], times: DocFields): DocumentChunk => {
             // 💡 BREADCRUMB INJECTION
             // We prepend the hierarchy to the text. This makes the vector highly relevant 
             // to searches for parent topics even if the body doesn't mention them.
@@ -2761,7 +2810,8 @@ export class ContentProcessor {
                     url: url,
                     hash: chunkId,
                     chunk_index: Math.floor(chunkCounter),
-                    total_chunks: 0  // Placeholder, will be updated after all chunks are created
+                    total_chunks: 0,  // Placeholder, will be updated after all chunks are created
+                    ...times
                 }
             };
             chunkCounter++; // Increment for next chunk
@@ -2787,6 +2837,7 @@ export class ContentProcessor {
 
             // Compute the appropriate topic hierarchy for merged content
             const topicHierarchy = computeTopicHierarchy();
+            const textStart = buffer.length - buffer.trimStart().length;
 
             if (charCount > MAX_CHARS) {
                 // 💡 OVERLAP SPLITTING
@@ -2799,19 +2850,23 @@ export class ContentProcessor {
                     // lone surrogate, which Qdrant's JSON parser rejects — the
                     // chunk then fails to store and is silently lost.
                     const subContent = Utils.sliceSafe(trimmedBuffer, i, i + MAX_CHARS);
-                    chunks.push(createDocumentChunk(subContent, topicHierarchy));
+                    const times = messageTime(textStart + i, textStart + Math.min(i + MAX_CHARS, trimmedBuffer.length));
+                    chunks.push(createDocumentChunk(subContent, topicHierarchy, times));
                 }
             } else {
-                chunks.push(createDocumentChunk(trimmedBuffer, topicHierarchy));
+                chunks.push(createDocumentChunk(trimmedBuffer, topicHierarchy, messageTime(textStart, textStart + charCount)));
             }
 
             buffer = ""; // Reset buffer after successful flush
             bufferHeadings = []; // Reset tracked headings
+            // The next buffer continues the last message until another one starts
+            bufferMessages = bufferMessages.slice(-1).map((message) => ({ ...message, offset: 0 }));
         };
     
         // --- Main Processing Loop ---
-        for (const line of lines) {
+        for (const [lineNumber, line] of lines.entries()) {
             const isHeading = line.startsWith("#");
+            const message = messageByLine.get(lineNumber);
     
             if (isHeading) {
                 // Update Hierarchy Stack for the new heading
@@ -2853,8 +2908,10 @@ export class ContentProcessor {
                 // Track this heading in the buffer
                 bufferHeadings.push({ level, text: headingText });
     
+                if (message) bufferMessages.push({ offset: buffer.length, at: message.at });
                 buffer += `${line}\n`;
             } else {
+                if (message) bufferMessages.push({ offset: buffer.length, at: message.at });
                 buffer += `${line}\n`;
                 
                 // Safety valve: if a single section is huge, flush it periodically
