@@ -244,11 +244,11 @@ Configuration is managed through two files:
     # OpenAI SDK at an OpenAI-compatible endpoint such as Ollama, LM Studio,
     # llama.cpp, vLLM, or a proxy gateway. When unset, the SDK uses the
     # default OpenAI endpoint. Equivalent to the `embedding.openai.base_url`
-    # field in config.yaml; the env var wins if both are set.
+    # field in config.yaml. A non-empty YAML value takes precedence.
     # Example values:
     #   OPENAI_BASE_URL="http://localhost:11434/v1"        # Ollama
     #   OPENAI_BASE_URL="https://gateway.example.com/v1"   # proxy / gateway
-    OPENAI_BASE_URL="http://localhost:11434/v1"
+    # Leave OPENAI_BASE_URL unset to use the SDK default.
 
     # Optional: Embedding dimension size (defaults to 3072)
     EMBEDDING_DIMENSION="3072"
@@ -389,7 +389,7 @@ Configuration is managed through two files:
       provider: 'openai'  # or 'azure'
       dimension: 3072  # Optional, defaults to 3072
       openai:
-        api_key: '${OPENAI_API_KEY}'  # Optional, uses env var by default
+        # Omit api_key to read OPENAI_API_KEY in both sync and eval.
         model: 'text-embedding-3-large'  # Optional, defaults to text-embedding-3-large
         # base_url: 'http://localhost:11434/v1'  # Optional, override OpenAI API base URL for Ollama / other OpenAI-compatible endpoints. Falls back to OPENAI_BASE_URL env var.
       # For Azure OpenAI, use this instead:
@@ -516,6 +516,29 @@ Configuration is managed through two files:
             collection_name: 'istio_docs_latest'
       # ... more sources
     ```
+
+### Using the same embedding endpoint for indexing and queries
+
+Sync and `doc2vec eval --config` read the OpenAI key, base URL and model from YAML first, falling back to the environment **per field**. An old `base_url` can therefore receive a new key. The [MCP server](mcp/README.md) reads its embedding settings from its own environment.
+
+For example, to use [Infron embeddings](https://infron.ai/docs/llm-apis/embeddings-api/overview), replace just the sample `embedding` block. Keep your `sources`.
+
+```yaml
+embedding:
+  provider: openai
+  dimension: 1536
+```
+
+Scope these variables to the sync, eval and MCP server processes, with `INFRON_API_KEY` supplied by your secret manager.
+
+```sh
+export EMBEDDING_PROVIDER=openai
+export OPENAI_API_KEY="${INFRON_API_KEY:?Set the gateway key first}"
+export OPENAI_BASE_URL=https://llm.onerouter.pro/v1
+export OPENAI_MODEL=openai/text-embedding-3-small
+```
+
+Check the endpoint before sending document text or queries. `dimension` sets the index width. The model controls vector length, so check that a sample returns 1,536 values. When switching embedding models, build a fresh index even if the dimensions match.
 
 ### Excluding paths from code sources
 

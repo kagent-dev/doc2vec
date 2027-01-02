@@ -13,7 +13,7 @@ vi.mock('openai', () => {
         this.embeddings = { create: mockCreate };
     }
     return {
-        OpenAI: MockOpenAI,
+        OpenAI: vi.fn(MockOpenAI),
         __mockEmbeddingsCreate: mockCreate,
     };
 });
@@ -174,6 +174,7 @@ vi.mock('../utils', async (importOriginal) => {
 
 // ─── Import the class under test (AFTER mocks are set up) ────────────────────
 
+import { OpenAI } from 'openai';
 import { Doc2Vec } from '../doc2vec';
 import { DatabaseManager } from '../database';
 import { FatalEmbeddingError } from '../types';
@@ -293,6 +294,20 @@ describe('Doc2Vec class', () => {
             expect((instance as any).openai).toBeDefined();
             expect((instance as any).openai.embeddings).toBeDefined();
             expect((instance as any).openai.embeddings.create).toBeDefined();
+        });
+
+        it.each([
+            ['explicit', { base_url: 'https://config.example/v1' }, 'https://config.example/v1'],
+            ['omitted', {}, 'https://env.example/v1'],
+        ] as const)('resolves the OpenAI endpoint with base_url %s in YAML', (_, openai, expected) => {
+            vi.stubEnv('OPENAI_BASE_URL', 'https://env.example/v1');
+            try {
+                const config = { ...makeMinimalConfig(), embedding: { provider: 'openai', openai } };
+                new Doc2Vec(writeTestConfig('ctor-endpoint.yaml', config));
+                expect(OpenAI).toHaveBeenCalledWith({ apiKey: 'test-key-for-tests', baseURL: expected });
+            } finally {
+                vi.unstubAllEnvs();
+            }
         });
 
         it('should initialize ContentProcessor with logger', () => {
